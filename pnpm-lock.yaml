@@ -187,7 +187,7 @@ importers:
     dependencies:
       cloudflare:
         specifier: ^7.0.0
-        version: 7.3.0
+        version: 7.5.0
     devDependencies:
       '@types/node':
         specifier: 24 - 26.6
@@ -869,8 +869,8 @@ packages:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
     engines: {node: '>=18'}
 
-  cloudflare@7.3.0:
-    resolution: {integrity: sha512-0P4cMFjzdIe388E57xNCV2wKzv1ZVZqMFu7+p2gsZuggbXs39xTKtXJN8FACkKh+xjLQ7dNruNlT/aT+9ajJtg==}
+  cloudflare@7.5.0:
+    resolution: {integrity: sha512-7r26p4k+FFZn766K/ItIV/XLZ40AUHcsgdMGfUeNvP81sVbIH69CNQE3q6Nwpt/+GBDomWANaYy0ctjnu+eKRg==}
     hasBin: true
 
   es-module-lexer@2.3.2:
@@ -1430,7 +1430,7 @@ snapshots:
 
   chai@6.3.0: {}
 
-  cloudflare@7.3.0: {}
+  cloudflare@7.5.0: {}
 
   es-module-lexer@2.3.2: {}
 
