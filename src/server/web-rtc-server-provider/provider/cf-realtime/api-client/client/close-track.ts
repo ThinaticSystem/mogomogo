@@ -2,7 +2,7 @@ import type { DeepReadonly } from "../../util/type.ts";
 import type { CommonOpts } from "../common.ts";
 import type { paths } from "../schema.ts";
 
-import { handleResponse, CfRealtimeApiError } from "../common.ts";
+import { DEFAULT_BASE_URL, endpointUrl, handleResponse, CfRealtimeApiError } from "../common.ts";
 
 type Schema = paths["/apps/{appId}/sessions/{sessionId}/tracks/close"]["put"];
 
@@ -28,12 +28,12 @@ export const closeTrack = async (
 	{ path: { appId, sessionId }, header: { apiToken }, body }: CloseTrack.Request,
 	{
 		fetch = globalThis.fetch,
-		baseUrl = "https://rtc.live.cloudflare.com/v1",
+		baseUrl = DEFAULT_BASE_URL,
 	}: CloseTrack.Opts = {},
 ) =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(
-			new URL(`/apps/${appId}/sessions/${sessionId}/tracks/close`, baseUrl),
+			endpointUrl(baseUrl, `apps/${appId}/sessions/${sessionId}/tracks/close`),
 			{
 				method: "PUT",
 				headers: {

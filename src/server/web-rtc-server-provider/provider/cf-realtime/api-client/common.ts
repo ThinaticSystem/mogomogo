@@ -9,6 +9,19 @@ export interface CommonOpts {
 	baseUrl?: string;
 }
 
+export const DEFAULT_BASE_URL = "https://rtc.live.cloudflare.com/v1";
+
+/**
+ * Resolve an API endpoint URL against {@link baseUrl} while keeping the path of {@link baseUrl}
+ *
+ * NOTE: `new URL("/apps/...", "https://rtc.live.cloudflare.com/v1")` drops `/v1`,
+ *       so the relative path is joined to the base path explicitly.
+ * @param baseUrl e.g. `https://rtc.live.cloudflare.com/v1` (a trailing slash is allowed)
+ * @param relativePath e.g. `apps/:appId/sessions/new` (a leading slash is allowed)
+ */
+export const endpointUrl = (baseUrl: string, relativePath: string) =>
+	new URL(relativePath.replace(/^\/+/, ""), baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
+
 export class CfRealtimeApiError extends Error {
 	/**
 	 * @throws {@link CfRealtimeApiError} Always

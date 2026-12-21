@@ -3,7 +3,7 @@ import type { CommonOpts } from "../common.ts";
 import type { paths } from "../schema.ts";
 
 import { queryStringFrom } from "../../../../../../util/url.ts";
-import { handleResponse, CfRealtimeApiError } from "../common.ts";
+import { DEFAULT_BASE_URL, endpointUrl, handleResponse, CfRealtimeApiError } from "../common.ts";
 
 type Schema = paths["/apps/{appId}/sessions/new"]["post"];
 
@@ -27,12 +27,12 @@ export const createSession = async (
 	{ path: { appId }, query, header: { apiToken } }: CreateSession.Request,
 	{
 		fetch = globalThis.fetch,
-		baseUrl = "https://rtc.live.cloudflare.com/v1",
+		baseUrl = DEFAULT_BASE_URL,
 	}: CreateSession.Opts = {},
 ): Promise<CreateSession.Response> =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(
-			new URL(`/apps/${appId}/sessions/new${query ? `?${queryStringFrom(query)}` : ""}`, baseUrl),
+			endpointUrl(baseUrl, `apps/${appId}/sessions/new${query ? `?${queryStringFrom(query)}` : ""}`),
 			{
 				method: "POST",
 				headers: {

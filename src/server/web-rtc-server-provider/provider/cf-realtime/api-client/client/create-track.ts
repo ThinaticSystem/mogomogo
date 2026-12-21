@@ -2,7 +2,7 @@ import type { DeepReadonly } from "../../util/type.ts";
 import type { CommonOpts } from "../common.ts";
 import type { paths } from "../schema.ts";
 
-import { handleResponse, CfRealtimeApiError } from "../common.ts";
+import { DEFAULT_BASE_URL, endpointUrl, handleResponse, CfRealtimeApiError } from "../common.ts";
 
 type Schema = paths["/apps/{appId}/sessions/{sessionId}/tracks/new"]["post"];
 
@@ -28,12 +28,12 @@ export const createTrack = async (
 	{ path: { appId, sessionId }, header: { apiToken }, body }: CreateTrack.Request,
 	{
 		fetch = globalThis.fetch,
-		baseUrl = "https://rtc.live.cloudflare.com/v1",
+		baseUrl = DEFAULT_BASE_URL,
 	}: CreateTrack.Opts = {},
 ) =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(
-			new URL(`/apps/${appId}/sessions/${sessionId}/tracks/new`, baseUrl),
+			endpointUrl(baseUrl, `apps/${appId}/sessions/${sessionId}/tracks/new`),
 			{
 				method: "POST",
 				headers: {
