@@ -33,9 +33,12 @@ suite.concurrent("applyOpusParameters()", () => {
 		const sdp = ["m=audio 9 UDP/TLS/RTP/SAVPF 109", "a=rtpmap:109 OPUS/48000/2", ""].join("\n");
 
 		expect(applyOpusParameters(sdp, { stereo: false })).toBe(
-			["m=audio 9 UDP/TLS/RTP/SAVPF 109", "a=rtpmap:109 OPUS/48000/2", "a=fmtp:109 stereo=0;sprop-stereo=0", ""].join(
-				"\n",
-			),
+			[
+				"m=audio 9 UDP/TLS/RTP/SAVPF 109",
+				"a=rtpmap:109 OPUS/48000/2",
+				"a=fmtp:109 stereo=0;sprop-stereo=0",
+				"",
+			].join("\n"),
 		);
 	});
 

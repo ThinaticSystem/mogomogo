@@ -26,10 +26,7 @@ export namespace RenegotiateSession {
  */
 export const renegotiateSession = async (
 	{ path: { appId, sessionId }, header: { apiToken }, body }: RenegotiateSession.Request,
-	{
-		fetch = globalThis.fetch,
-		baseUrl = DEFAULT_BASE_URL,
-	}: RenegotiateSession.Opts = {},
+	{ fetch = globalThis.fetch, baseUrl = DEFAULT_BASE_URL }: RenegotiateSession.Opts = {},
 ) =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(

@@ -41,7 +41,10 @@ export class MemoryStorageProvider implements StorageProvider {
 		return session ? cloneMutterer(session) : null;
 	}
 
-	async touchMuttererSession(mogomogoSessionId: MogomogoSessionId, lastActiveAt: Date): Promise<void> {
+	async touchMuttererSession(
+		mogomogoSessionId: MogomogoSessionId,
+		lastActiveAt: Date,
+	): Promise<void> {
 		const session = this.#mutterers.get(mogomogoSessionId);
 		if (session) session.lastActiveAt = new Date(lastActiveAt.getTime());
 	}
@@ -68,7 +71,10 @@ export class MemoryStorageProvider implements StorageProvider {
 		return session ? cloneTapper(session) : null;
 	}
 
-	async touchTapperSession(mogomogoSessionId: MogomogoSessionId, lastActiveAt: Date): Promise<void> {
+	async touchTapperSession(
+		mogomogoSessionId: MogomogoSessionId,
+		lastActiveAt: Date,
+	): Promise<void> {
 		const session = this.#tappers.get(mogomogoSessionId);
 		if (session) session.lastActiveAt = new Date(lastActiveAt.getTime());
 	}

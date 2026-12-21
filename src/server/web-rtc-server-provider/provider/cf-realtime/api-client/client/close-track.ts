@@ -26,10 +26,7 @@ export namespace CloseTrack {
  */
 export const closeTrack = async (
 	{ path: { appId, sessionId }, header: { apiToken }, body }: CloseTrack.Request,
-	{
-		fetch = globalThis.fetch,
-		baseUrl = DEFAULT_BASE_URL,
-	}: CloseTrack.Opts = {},
+	{ fetch = globalThis.fetch, baseUrl = DEFAULT_BASE_URL }: CloseTrack.Opts = {},
 ) =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(

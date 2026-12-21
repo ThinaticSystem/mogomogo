@@ -26,10 +26,7 @@ export namespace CreateTrack {
  */
 export const createTrack = async (
 	{ path: { appId, sessionId }, header: { apiToken }, body }: CreateTrack.Request,
-	{
-		fetch = globalThis.fetch,
-		baseUrl = DEFAULT_BASE_URL,
-	}: CreateTrack.Opts = {},
+	{ fetch = globalThis.fetch, baseUrl = DEFAULT_BASE_URL }: CreateTrack.Opts = {},
 ) =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(

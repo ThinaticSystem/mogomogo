@@ -103,7 +103,9 @@ export class Mutterer {
 			await peerConnection.setRemoteDescription({
 				type: sessionDescription.type,
 				// The answer tells our encoder how to encode (stereo, bitrate, DTX, ...)
-				sdp: profile ? applyOpusParameters(sessionDescription.sdp, profile.opus) : sessionDescription.sdp,
+				sdp: profile
+					? applyOpusParameters(sessionDescription.sdp, profile.opus)
+					: sessionDescription.sdp,
 			});
 			await connected;
 

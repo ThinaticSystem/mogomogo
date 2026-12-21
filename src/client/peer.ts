@@ -33,9 +33,7 @@ export const waitForConnection = (
 				case "failed":
 				case "closed":
 					cleanUp();
-					reject(
-						new MogomogoClientError(`Peer connection ${peerConnection.connectionState}`),
-					);
+					reject(new MogomogoClientError(`Peer connection ${peerConnection.connectionState}`));
 					break;
 			}
 		};

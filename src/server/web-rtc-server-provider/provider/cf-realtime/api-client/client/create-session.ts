@@ -25,14 +25,14 @@ export namespace CreateSession {
  */
 export const createSession = async (
 	{ path: { appId }, query, header: { apiToken } }: CreateSession.Request,
-	{
-		fetch = globalThis.fetch,
-		baseUrl = DEFAULT_BASE_URL,
-	}: CreateSession.Opts = {},
+	{ fetch = globalThis.fetch, baseUrl = DEFAULT_BASE_URL }: CreateSession.Opts = {},
 ): Promise<CreateSession.Response> =>
 	CfRealtimeApiError.wrapThrown(async () => {
 		const response = await fetch(
-			endpointUrl(baseUrl, `apps/${appId}/sessions/new${query ? `?${queryStringFrom(query)}` : ""}`),
+			endpointUrl(
+				baseUrl,
+				`apps/${appId}/sessions/new${query ? `?${queryStringFrom(query)}` : ""}`,
+			),
 			{
 				method: "POST",
 				headers: {
