@@ -30,31 +30,63 @@ const api = await runWithEnvironmentVariables(async function* () {
 			appId: env.CLOUDFLARE_SFU_APP_ID,
 		}),
 		storageProvider: {
-			saveMuttererSession: async (mogomogoSessionId, relations) => {
-				await db.muttererSessions.Create({ mogomogoSessionId, ...relations });
+			saveMuttererSession: async (mogomogoSessionId, session) => {
+				await db.muttererSessions.Create({ mogomogoSessionId, ...session });
 			},
 			loadMuttererSession: async (mogomogoSessionId) => {
 				return await db.muttererSessions.Read(mogomogoSessionId);
 			},
+			touchMuttererSession: async (mogomogoSessionId, lastActiveAt) => {
+				await db.muttererSessions.Update(
+					(columns) => columns.mogomogoSessionId === mogomogoSessionId,
+					{ lastActiveAt },
+				);
+			},
+			deleteMuttererSession: async (mogomogoSessionId) => {
+				await db.muttererSessions.Delete(
+					(columns) => columns.mogomogoSessionId === mogomogoSessionId,
+				);
+			},
 			deleteOutdatedMuttererSessions: async (olderThan) => {
 				await db.muttererSessions.Delete(
-					({ createdAt }) => createdAt.getTime() < olderThan.getTime(),
+					({ lastActiveAt }) => lastActiveAt.getTime() < olderThan.getTime(),
 				);
 			},
-			deleteOutdatedTapperSessions: async (olderThan) => {
-				await db.tapperSessions.Delete(
-					({ createdAt }) => createdAt.getTime() < olderThan.getTime(),
-				);
-			},
-			saveTapperSession: async (mogomogoSessionId, relations) => {
-				await db.tapperSessions.Create({ mogomogoSessionId, ...relations });
+			saveTapperSession: async (mogomogoSessionId, session) => {
+				await db.tapperSessions.Create({ mogomogoSessionId, ...session });
 			},
 			loadTapperSession: async (mogomogoSessionId) => {
 				return await db.tapperSessions.Read(mogomogoSessionId);
 			},
+			touchTapperSession: async (mogomogoSessionId, lastActiveAt) => {
+				await db.tapperSessions.Update(
+					(columns) => columns.mogomogoSessionId === mogomogoSessionId,
+					{ lastActiveAt },
+				);
+			},
+			deleteTapperSession: async (mogomogoSessionId) => {
+				await db.tapperSessions.Delete(
+					(columns) => columns.mogomogoSessionId === mogomogoSessionId,
+				);
+			},
+			countTapperSessions: async (muttererMogomogoSessionId, { activeSince }) => {
+				const sessions = await db.tapperSessions.List(
+					(columns) =>
+						columns.muttererMogomogoSessionId === muttererMogomogoSessionId &&
+						columns.lastActiveAt.getTime() >= activeSince.getTime(),
+				);
+				return sessions.length;
+			},
+			deleteOutdatedTapperSessions: async (olderThan) => {
+				await db.tapperSessions.Delete(
+					({ lastActiveAt }) => lastActiveAt.getTime() < olderThan.getTime(),
+				);
+			},
 		},
 		config: {
 			debugMode: true,
+			// This example does not send keep-alive, so keep sessions for a day
+			sessionTimeout: 24 * 60 * 60 * 1_000,
 		},
 	});
 
@@ -290,6 +322,7 @@ const api = await runWithEnvironmentVariables(async function* () {
 					mogomogoSessionId: mutteringState.mogomogoSessionId,
 					sessionDescription: body.sessionDescription,
 				});
+				await db.mutteringStates.Delete(({ userId }) => userId === session.userId);
 				logger.info(
 					`User with ID ${session.userId} closed track on muttering session with Mogomogo session ID ${mutteringState.mogomogoSessionId}.`,
 				);
@@ -327,9 +360,9 @@ const api = await runWithEnvironmentVariables(async function* () {
 
 				await mgmg.stopTapping({
 					mogomogoSessionId: tappingState.mogomogoSessionId,
-					muttererMogomogoSessionId: body.muttererSessionId,
 					sessionDescription: body.sessionDescription,
 				});
+				await db.tappingStates.Delete(({ userId }) => userId === session.userId);
 				logger.info(
 					`User with ID ${session.userId} stopped tapping session with Mogomogo session ID ${tappingState.mogomogoSessionId}.`,
 				);

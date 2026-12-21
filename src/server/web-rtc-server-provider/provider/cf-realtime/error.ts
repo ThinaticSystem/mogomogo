@@ -28,6 +28,28 @@ export class CfRealtimeWebRtcServerProviderError extends WebRtcServerProviderErr
 		}
 	}
 
+	/**
+	 * Cloudflare Realtime API may respond with `200 OK` while reporting errors in the body
+	 * @throws {@link CfRealtimeWebRtcServerProviderError} When the response body (or any of its tracks) has `errorCode`
+	 */
+	static throwIfErrorResponse(response: {
+		errorCode?: string;
+		errorDescription?: string;
+		tracks?: readonly { errorCode?: string; errorDescription?: string }[];
+	}): void {
+		if (response.errorCode !== undefined) {
+			throw new CfRealtimeWebRtcServerProviderError(
+				`Cloudflare Realtime API error: ${response.errorCode} (${response.errorDescription ?? "no description"})`,
+			);
+		}
+		const trackError = response.tracks?.find(({ errorCode }) => errorCode !== undefined);
+		if (trackError) {
+			throw new CfRealtimeWebRtcServerProviderError(
+				`Cloudflare Realtime API track error: ${trackError.errorCode} (${trackError.errorDescription ?? "no description"})`,
+			);
+		}
+	}
+
 	constructor(message?: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "CfRealtimeWebRtcServerProviderError";
