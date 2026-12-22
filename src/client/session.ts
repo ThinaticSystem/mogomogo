@@ -3,7 +3,12 @@ import type { AudioProfile } from "./audio.ts";
 import type { ChannelMode, ChannelRouting } from "./channel.ts";
 import type { OpusParameters } from "./sdp.ts";
 
-import { AUDIO_PROFILES, getAudioStream, withMaxBitrate } from "./audio.ts";
+import {
+	AUDIO_PROFILES,
+	getAudioStream,
+	isDeviceUnavailableError,
+	withMaxBitrate,
+} from "./audio.ts";
 import { routeChannels } from "./channel.ts";
 import { Emitter } from "./emitter.ts";
 import { Mutterer } from "./mutterer.ts";
@@ -186,6 +191,17 @@ export interface MutteringSessionOptions extends KeepAliveOptions {
 	maxBitrate?: number | undefined;
 	/** `MediaDeviceInfo.deviceId` of the input device. Ignored when {@link stream} is given. */
 	deviceId?: string | undefined;
+	/**
+	 * Capture the default device when {@link deviceId} is not available (unplugged, ...).
+	 * {@link MutteringSession.unavailableDeviceId} tells it happened.
+	 * @default false
+	 */
+	fallbackToDefaultDevice?: boolean | undefined;
+	/**
+	 * Emit `reminder` every this milliseconds while muttering, e.g. to remind the user that they are still on air.
+	 * `undefined` or `0` turns it off. See {@link MutteringSession.setReminderInterval}.
+	 */
+	reminderInterval?: number | undefined;
 	/** Publish this stream instead of capturing one with {@link profile} */
 	stream?: MediaStream | undefined;
 	/**
@@ -209,14 +225,25 @@ export interface MutteringSessionOptions extends KeepAliveOptions {
  * session.on("tappersCount", (count) => render(count));
  * session.on("end", (reason) => render(reason));
  */
-export class MutteringSession extends Session<SessionEvents> {
+export interface MutteringSessionEvents extends SessionEvents {
+	/** Emitted every `reminderInterval` while muttering, with the milliseconds since the start */
+	reminder: [elapsed: number];
+}
+
+export class MutteringSession extends Session<MutteringSessionEvents> {
 	readonly #mutterer: Mutterer;
 	readonly #profile: AudioProfile;
 	readonly #mediaDevices: MediaDevices | undefined;
 	readonly #ownsStream: boolean;
 	readonly #createAudioContext: (() => AudioContext) | undefined;
 	readonly mogomogoSessionId: string;
+	/** `Date.now()` when muttering started */
+	readonly startedAt: number = Date.now();
+	/** The requested input device which was not available, when it fell back to the default device */
+	readonly unavailableDeviceId: string | undefined;
 	#deviceId: string | undefined;
+	#reminderInterval: number | undefined;
+	#reminderTimer: ReturnType<typeof setTimeout> | null = null;
 	/** The stream from the input device (or the given one), before {@link ChannelMode} is applied */
 	#input: MediaStream;
 	#routing: ChannelRouting;
@@ -235,6 +262,8 @@ export class MutteringSession extends Session<SessionEvents> {
 		input: MediaStream;
 		routing: ChannelRouting;
 		createAudioContext: (() => AudioContext) | undefined;
+		unavailableDeviceId: string | undefined;
+		reminderInterval: number | undefined;
 	}) {
 		super({
 			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
@@ -249,6 +278,8 @@ export class MutteringSession extends Session<SessionEvents> {
 		this.#input = opts.input;
 		this.#routing = opts.routing;
 		this.#createAudioContext = opts.createAudioContext;
+		this.unavailableDeviceId = opts.unavailableDeviceId;
+		this.setReminderInterval(opts.reminderInterval);
 
 		this.#mutterer.onConnectionStateChange((state) => {
 			if (state === "failed") void this.end("connectionFailed");
@@ -264,7 +295,9 @@ export class MutteringSession extends Session<SessionEvents> {
 		transport,
 		profile: baseProfile = AUDIO_PROFILES.music,
 		maxBitrate,
-		deviceId,
+		deviceId: requestedDeviceId,
+		fallbackToDefaultDevice = false,
+		reminderInterval,
 		stream: givenStream,
 		channelMode = "stereo",
 		createAudioContext,
@@ -277,9 +310,22 @@ export class MutteringSession extends Session<SessionEvents> {
 		signal?.throwIfAborted();
 		const profile =
 			maxBitrate === undefined ? baseProfile : withMaxBitrate(baseProfile, maxBitrate);
-		const input =
-			givenStream ??
-			(await getAudioStream({ profile, deviceId, ...(mediaDevices ? { mediaDevices } : {}) }));
+		let deviceId = requestedDeviceId;
+		let unavailableDeviceId: string | undefined;
+		const capture = () =>
+			getAudioStream({ profile, deviceId, ...(mediaDevices ? { mediaDevices } : {}) });
+		let input = givenStream;
+		if (!input) {
+			try {
+				input = await capture();
+			} catch (error) {
+				if (!fallbackToDefaultDevice || deviceId === undefined || !isDeviceUnavailableError(error))
+					throw error;
+				unavailableDeviceId = deviceId;
+				deviceId = undefined;
+				input = await capture();
+			}
+		}
 
 		let mogomogoSessionId: string | undefined;
 		let routing: ChannelRouting | undefined;
@@ -323,6 +369,8 @@ export class MutteringSession extends Session<SessionEvents> {
 			input,
 			routing,
 			createAudioContext,
+			unavailableDeviceId,
+			reminderInterval,
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
@@ -335,6 +383,35 @@ export class MutteringSession extends Session<SessionEvents> {
 	/** The published stream */
 	get stream(): MediaStream {
 		return this.#mutterer.stream;
+	}
+
+	/** Milliseconds between `reminder`s (`undefined`: off) */
+	get reminderInterval(): number | undefined {
+		return this.#reminderInterval;
+	}
+
+	/**
+	 * Change the interval of `reminder` (`undefined` or `0`: off).
+	 * The reminders keep counting from {@link startedAt}: with 15 minutes, they come at 15, 30, 45, ... minutes.
+	 */
+	setReminderInterval(interval: number | undefined): void {
+		if (this.#reminderTimer !== null) clearTimeout(this.#reminderTimer);
+		this.#reminderTimer = null;
+		this.#reminderInterval = interval !== undefined && interval > 0 ? interval : undefined;
+		if (this.#reminderInterval !== undefined && !this.ended) this.#scheduleReminder();
+	}
+
+	#scheduleReminder(): void {
+		const interval = this.#reminderInterval!;
+		const elapsed = Date.now() - this.startedAt;
+		const next = (Math.floor(elapsed / interval) + 1) * interval;
+		this.#reminderTimer = setTimeout(() => {
+			this.#reminderTimer = null;
+			if (this.ended) return;
+			// Timers of background tabs can be late. Tell the actual time and keep the schedule.
+			this.emit("reminder", Date.now() - this.startedAt);
+			this.#scheduleReminder();
+		}, next - elapsed);
 	}
 
 	/** Which channels of the input are sent */
@@ -413,6 +490,7 @@ export class MutteringSession extends Session<SessionEvents> {
 	}
 
 	protected async close(): Promise<void> {
+		this.setReminderInterval(undefined);
 		await this.#change;
 		await this.#mutterer.stop({ stopTracks: false });
 		await this.#routing.close();

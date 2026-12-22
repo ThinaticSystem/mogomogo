@@ -9,7 +9,7 @@ import {
 	fakeMediaDevices,
 	installFakeWebRtc,
 } from "../util/test/fake-webrtc.ts";
-import { listAudioInputDevices } from "./audio.ts";
+import { isAudioInputPermitted, listAudioInputDevices } from "./audio.ts";
 import { MutteringSession, TappingSession } from "./session.ts";
 
 beforeAll(() => {
@@ -173,9 +173,91 @@ suite("MutteringSession", () => {
 	});
 
 	test("lists the input devices", async ({ expect }) => {
-		expect(await listAudioInputDevices(fakeMediaDevices())).toEqual([
-			{ kind: "audioinput", deviceId: "mic", label: "Mic" },
+		expect(await listAudioInputDevices({ mediaDevices: fakeMediaDevices() })).toEqual([
+			{ kind: "audioinput", deviceId: "mic", label: "Mic mic" },
 		]);
+	});
+
+	test("asks for the permission to list the input devices with their labels", async ({
+		expect,
+	}) => {
+		const mediaDevices = fakeMediaDevices({ permitted: false });
+		const hidden = await listAudioInputDevices({ mediaDevices });
+		expect(isAudioInputPermitted(hidden)).toBe(false);
+		expect(mediaDevices.state.requests).toEqual([]);
+
+		const devices = await listAudioInputDevices({ mediaDevices, requestPermission: true });
+		expect(isAudioInputPermitted(devices)).toBe(true);
+		expect(devices.map(({ deviceId }) => deviceId)).toEqual(["mic"]);
+		expect(mediaDevices.state.requests).toHaveLength(1);
+
+		await listAudioInputDevices({ mediaDevices, requestPermission: true });
+		expect(mediaDevices.state.requests).toHaveLength(1);
+	});
+
+	test("falls back to the default device when the requested one is gone", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		await expect(
+			MutteringSession.start({ transport, mediaDevices: fakeMediaDevices(), deviceId: "gone" }),
+		).rejects.toThrow("No such device");
+
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			deviceId: "gone",
+			fallbackToDefaultDevice: true,
+		});
+		expect(session.unavailableDeviceId).toBe("gone");
+		expect(session.deviceId).toBeUndefined();
+		await session.stop();
+
+		const present = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			deviceId: "mic",
+			fallbackToDefaultDevice: true,
+		});
+		expect(present.unavailableDeviceId).toBeUndefined();
+		expect(present.deviceId).toBe("mic");
+		await present.stop();
+	});
+
+	test("reminds at every interval from the start, also when a timer comes late", async ({
+		expect,
+	}) => {
+		vi.useFakeTimers();
+		try {
+			const { transport } = mutteringTransport();
+			const session = await MutteringSession.start({
+				transport,
+				mediaDevices: fakeMediaDevices(),
+				reminderInterval: 60_000,
+				keepAliveInterval: 3_600_000,
+			});
+			const reminders: number[] = [];
+			session.on("reminder", (elapsed) => reminders.push(elapsed));
+
+			await vi.advanceTimersByTimeAsync(59_000);
+			expect(reminders).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(reminders).toEqual([60_000]);
+
+			// Changing the interval keeps counting from the start
+			session.setReminderInterval(150_000);
+			await vi.advanceTimersByTimeAsync(90_000);
+			expect(reminders).toEqual([60_000, 150_000]);
+
+			session.setReminderInterval(undefined);
+			await vi.advanceTimersByTimeAsync(600_000);
+			expect(reminders).toHaveLength(2);
+
+			session.setReminderInterval(60_000);
+			await session.stop();
+			await vi.advanceTimersByTimeAsync(600_000);
+			expect(reminders).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

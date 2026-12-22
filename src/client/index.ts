@@ -9,6 +9,7 @@ export type { MuttererOptions, MuttererSignaling } from "./mutterer.ts";
 export type { ConnectionState } from "./peer.ts";
 export type { OpusParameters } from "./sdp.ts";
 export type {
+	MutteringSessionEvents,
 	MutteringSessionOptions,
 	MutteringTransport,
 	SessionEndReason,
@@ -17,7 +18,14 @@ export type {
 } from "./session.ts";
 export type { TapperOptions, TapperSignaling } from "./tapper.ts";
 
-export { AUDIO_PROFILES, getAudioStream, listAudioInputDevices, withMaxBitrate } from "./audio.ts";
+export {
+	AUDIO_PROFILES,
+	getAudioStream,
+	isAudioInputPermitted,
+	isDeviceUnavailableError,
+	listAudioInputDevices,
+	withMaxBitrate,
+} from "./audio.ts";
 export { CHANNEL_MODES, routeChannels } from "./channel.ts";
 export { MogomogoClientError } from "./error.ts";
 export { Mutterer } from "./mutterer.ts";

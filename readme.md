@@ -70,7 +70,7 @@ Without rooms, `startMuttering()` / `startTapping({ muttererMogomogoSessionId })
 ### Browser
 
 ```ts
-import { MutteringSession, TappingSession } from "mogomogo/client";
+import { listAudioInputDevices, MutteringSession, TappingSession } from "mogomogo/client";
 
 // Mutter. Captures the input device with the `music` profile (no echo cancellation,
 // noise suppression, auto gain control or DTX; stereo Opus at a high bitrate) and keeps alive.
@@ -82,12 +82,20 @@ const muttering = await MutteringSession.start({
 	},
 	maxBitrate: 256_000,
 	channelMode: "stereo", // "stereo" | "mono" (L+R mixed down) | "left" | "right"
+	deviceId: savedDeviceId,
+	fallbackToDefaultDevice: true, // `muttering.unavailableDeviceId` tells when the saved device was gone
+	reminderInterval: 15 * 60_000, // emits "reminder" every 15 minutes on air
 });
+muttering.on("reminder", (elapsed) => notify(elapsed));
 muttering.on("tappersCount", (count) => render(count));
 muttering.on("end", (reason) => render(reason)); // "stopped" | "sessionLost" | "connectionFailed"
 await muttering.switchInputDevice(deviceId);
 await muttering.setChannelMode("left"); // the tappers hear only L from now on
 muttering.inputChannelCount; // 1 for a mono microphone, which sends the same sound in every mode
+muttering.setReminderInterval(undefined); // no more reminders
+
+// Asks for the microphone first when needed, so that the devices come with their labels
+const devices = await listAudioInputDevices({ requestPermission: true });
 await muttering.stop();
 
 // Tap. Plays the stream and keeps alive.

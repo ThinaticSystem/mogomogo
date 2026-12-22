@@ -74,10 +74,41 @@ export const withMaxBitrate = (profile: AudioProfile, maxBitrate: number): Audio
 });
 
 /** Audio input devices. Their labels may be empty until the permission to use a microphone is granted. */
-export const listAudioInputDevices = async (
-	mediaDevices: MediaDevices = navigator.mediaDevices,
-): Promise<MediaDeviceInfo[]> =>
-	(await mediaDevices.enumerateDevices()).filter(({ kind }) => kind === "audioinput");
+export const listAudioInputDevices = async ({
+	mediaDevices = navigator.mediaDevices,
+	requestPermission = false,
+}: {
+	mediaDevices?: MediaDevices | undefined;
+	/**
+	 * Ask for the permission of the microphone first when it is not granted yet,
+	 * so that the devices come with their IDs and labels
+	 */
+	requestPermission?: boolean | undefined;
+} = {}): Promise<MediaDeviceInfo[]> => {
+	const list = async () =>
+		(await mediaDevices.enumerateDevices()).filter(({ kind }) => kind === "audioinput");
+	const devices = await list();
+	if (!requestPermission || isAudioInputPermitted(devices)) return devices;
+
+	const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
+	for (const track of stream.getTracks()) track.stop();
+	return await list();
+};
+
+/**
+ * Whether the devices listed by {@link listAudioInputDevices} come with their labels,
+ * which browsers hide until the permission of the microphone is granted
+ */
+export const isAudioInputPermitted = (devices: readonly MediaDeviceInfo[]): boolean =>
+	devices.some(({ label }) => label !== "");
+
+/**
+ * Whether an error of `getUserMedia()` says that the requested device is not there
+ * (as opposed to the permission being denied)
+ */
+export const isDeviceUnavailableError = (error: unknown): boolean =>
+	error instanceof Error &&
+	(error.name === "OverconstrainedError" || error.name === "NotFoundError");
 
 /**
  * Get an audio stream from an input device with the given profile

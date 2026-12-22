@@ -180,11 +180,39 @@ export const installFakeWebRtc = () => {
 	});
 };
 
-export const fakeMediaDevices = ({ channelCount = 2 }: { channelCount?: number } = {}) =>
-	({
-		getUserMedia: async () => new FakeMediaStream([new FakeMediaStreamTrack(channelCount)]),
+/**
+ * @param opts.permitted Whether the permission of the microphone is granted. `getUserMedia()` grants it.
+ * @param opts.devices The IDs of the input devices which can be captured
+ */
+export const fakeMediaDevices = ({
+	channelCount = 2,
+	permitted = true,
+	devices = ["mic"],
+}: { channelCount?: number; permitted?: boolean; devices?: string[] } = {}) => {
+	const state = { permitted, requests: [] as MediaStreamConstraints[] };
+	const mediaDevices = {
+		getUserMedia: async (constraints: MediaStreamConstraints) => {
+			state.requests.push(constraints);
+			const audio = constraints.audio as MediaTrackConstraints | true;
+			const exact =
+				audio === true ? undefined : (audio.deviceId as { exact?: string } | undefined)?.exact;
+			if (exact !== undefined && !devices.includes(exact))
+				throw Object.assign(new Error("No such device"), { name: "OverconstrainedError" });
+			state.permitted = true;
+			return new FakeMediaStream([new FakeMediaStreamTrack(channelCount)]);
+		},
 		enumerateDevices: async () => [
-			{ kind: "audioinput", deviceId: "mic", label: "Mic" },
-			{ kind: "audiooutput", deviceId: "speaker", label: "Speaker" },
+			...devices.map((deviceId) =>
+				state.permitted
+					? { kind: "audioinput", deviceId, label: `Mic ${deviceId}` }
+					: { kind: "audioinput", deviceId: "", label: "" },
+			),
+			{
+				kind: "audiooutput",
+				deviceId: state.permitted ? "speaker" : "",
+				label: state.permitted ? "Speaker" : "",
+			},
 		],
-	}) as unknown as MediaDevices;
+	};
+	return Object.assign(mediaDevices as unknown as MediaDevices, { state });
+};
