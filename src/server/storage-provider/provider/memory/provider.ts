@@ -2,8 +2,8 @@ import type { ReadonlyRecursive } from "../../../../util/type.ts";
 import type {
 	MogomogoSessionId,
 	MuttererSession,
-	Room,
-	RoomKey,
+	MogomogoRecord,
+	MogomogoKey,
 	StorageProvider,
 	TapperSession,
 } from "../../interface.ts";
@@ -11,7 +11,7 @@ import type {
 const cloneMutterer = (session: ReadonlyRecursive<MuttererSession>): MuttererSession => ({
 	webRtcServerSessionId: session.webRtcServerSessionId,
 	tracks: session.tracks.map(({ trackName, mid }) => ({ trackName, mid })),
-	roomKey: session.roomKey,
+	mogomogoKey: session.mogomogoKey,
 	createdAt: new Date(session.createdAt.getTime()),
 	lastActiveAt: new Date(session.lastActiveAt.getTime()),
 });
@@ -23,10 +23,10 @@ const cloneTapper = (session: ReadonlyRecursive<TapperSession>): TapperSession =
 	lastActiveAt: new Date(session.lastActiveAt.getTime()),
 });
 
-const cloneRoom = (room: ReadonlyRecursive<Room>): Room => ({
-	muttererMogomogoSessionId: room.muttererMogomogoSessionId,
-	openedAt: new Date(room.openedAt.getTime()),
-	lastActiveAt: new Date(room.lastActiveAt.getTime()),
+const cloneMogomogo = (record: ReadonlyRecursive<MogomogoRecord>): MogomogoRecord => ({
+	muttererMogomogoSessionId: record.muttererMogomogoSessionId,
+	openedAt: new Date(record.openedAt.getTime()),
+	lastActiveAt: new Date(record.lastActiveAt.getTime()),
 });
 
 /**
@@ -37,7 +37,7 @@ const cloneRoom = (room: ReadonlyRecursive<Room>): Room => ({
 export class MemoryStorageProvider implements StorageProvider {
 	readonly #mutterers = new Map<MogomogoSessionId, MuttererSession>();
 	readonly #tappers = new Map<MogomogoSessionId, TapperSession>();
-	readonly #rooms = new Map<RoomKey, Room>();
+	readonly #mogomogos = new Map<MogomogoKey, MogomogoRecord>();
 
 	async saveMuttererSession(
 		mogomogoSessionId: MogomogoSessionId,
@@ -115,36 +115,39 @@ export class MemoryStorageProvider implements StorageProvider {
 		}
 	}
 
-	async saveRoom(roomKey: RoomKey, room: ReadonlyRecursive<Room>): Promise<void> {
-		this.#rooms.set(roomKey, cloneRoom(room));
+	async saveMogomogo(
+		mogomogoKey: MogomogoKey,
+		record: ReadonlyRecursive<MogomogoRecord>,
+	): Promise<void> {
+		this.#mogomogos.set(mogomogoKey, cloneMogomogo(record));
 	}
 
-	async loadRoom(roomKey: RoomKey): Promise<null | Room> {
-		const room = this.#rooms.get(roomKey);
-		return room ? cloneRoom(room) : null;
+	async loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord> {
+		const record = this.#mogomogos.get(mogomogoKey);
+		return record ? cloneMogomogo(record) : null;
 	}
 
-	async deleteRoom(roomKey: RoomKey): Promise<void> {
-		this.#rooms.delete(roomKey);
+	async deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void> {
+		this.#mogomogos.delete(mogomogoKey);
 	}
 
-	async listActiveRooms({
+	async listActiveMogomogos({
 		activeSince,
 		limit,
 	}: {
 		activeSince: Date;
 		limit: number;
-	}): Promise<RoomKey[]> {
-		return [...this.#rooms]
+	}): Promise<MogomogoKey[]> {
+		return [...this.#mogomogos]
 			.filter(([, { lastActiveAt }]) => lastActiveAt.getTime() >= activeSince.getTime())
 			.sort(([, a], [, b]) => b.lastActiveAt.getTime() - a.lastActiveAt.getTime())
 			.slice(0, limit)
-			.map(([roomKey]) => roomKey);
+			.map(([mogomogoKey]) => mogomogoKey);
 	}
 
-	async listOutdatedRooms(olderThan: Date): Promise<RoomKey[]> {
-		return [...this.#rooms]
+	async listOutdatedMogomogos(olderThan: Date): Promise<MogomogoKey[]> {
+		return [...this.#mogomogos]
 			.filter(([, { lastActiveAt }]) => lastActiveAt.getTime() < olderThan.getTime())
-			.map(([roomKey]) => roomKey);
+			.map(([mogomogoKey]) => mogomogoKey);
 	}
 }

@@ -2,8 +2,8 @@ import type { ReadonlyRecursive } from "../../../../util/type.ts";
 import type {
 	MogomogoSessionId,
 	MuttererSession,
-	Room,
-	RoomKey,
+	MogomogoRecord,
+	MogomogoKey,
 	StorageProvider,
 	TapperSession,
 } from "../../interface.ts";
@@ -98,7 +98,7 @@ export class RedisStorageProvider implements StorageProvider {
 		await this.#setJson(this.#key("mutterer", mogomogoSessionId), {
 			webRtcServerSessionId: session.webRtcServerSessionId,
 			tracks: session.tracks.map(({ trackName, mid }) => ({ trackName, mid })),
-			roomKey: session.roomKey,
+			mogomogoKey: session.mogomogoKey,
 			createdAt: session.createdAt.getTime(),
 			lastActiveAt: session.lastActiveAt.getTime(),
 		} satisfies Serialized<MuttererSession>);
@@ -200,42 +200,45 @@ export class RedisStorageProvider implements StorageProvider {
 
 	// #endregion
 
-	// #region Room
+	// #region Mogomogo
 
-	async saveRoom(roomKey: RoomKey, room: ReadonlyRecursive<Room>): Promise<void> {
+	async saveMogomogo(
+		mogomogoKey: MogomogoKey,
+		record: ReadonlyRecursive<MogomogoRecord>,
+	): Promise<void> {
 		await Promise.all([
-			this.#setJson(this.#key("room", roomKey), {
-				muttererMogomogoSessionId: room.muttererMogomogoSessionId,
-				openedAt: room.openedAt.getTime(),
-				lastActiveAt: room.lastActiveAt.getTime(),
-			} satisfies Serialized<Room>),
-			this.#redis.zadd(this.#key("rooms"), room.lastActiveAt.getTime(), roomKey),
+			this.#setJson(this.#key("mogomogo", mogomogoKey), {
+				muttererMogomogoSessionId: record.muttererMogomogoSessionId,
+				openedAt: record.openedAt.getTime(),
+				lastActiveAt: record.lastActiveAt.getTime(),
+			} satisfies Serialized<MogomogoRecord>),
+			this.#redis.zadd(this.#key("mogomogos"), record.lastActiveAt.getTime(), mogomogoKey),
 		]);
 	}
 
-	async loadRoom(roomKey: RoomKey): Promise<null | Room> {
-		const raw = await this.#getJson<Serialized<Room>>(this.#key("room", roomKey));
+	async loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord> {
+		const raw = await this.#getJson<Serialized<MogomogoRecord>>(this.#key("mogomogo", mogomogoKey));
 		return raw === null
 			? null
 			: { ...raw, openedAt: new Date(raw.openedAt), lastActiveAt: new Date(raw.lastActiveAt) };
 	}
 
-	async deleteRoom(roomKey: RoomKey): Promise<void> {
+	async deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void> {
 		await Promise.all([
-			this.#redis.del(this.#key("room", roomKey)),
-			this.#redis.zrem(this.#key("rooms"), roomKey),
+			this.#redis.del(this.#key("mogomogo", mogomogoKey)),
+			this.#redis.zrem(this.#key("mogomogos"), mogomogoKey),
 		]);
 	}
 
-	async listActiveRooms({
+	async listActiveMogomogos({
 		activeSince,
 		limit,
 	}: {
 		activeSince: Date;
 		limit: number;
-	}): Promise<RoomKey[]> {
+	}): Promise<MogomogoKey[]> {
 		return this.#redis.zrevrangebyscore(
-			this.#key("rooms"),
+			this.#key("mogomogos"),
 			"+inf",
 			activeSince.getTime(),
 			"LIMIT",
@@ -244,8 +247,8 @@ export class RedisStorageProvider implements StorageProvider {
 		);
 	}
 
-	async listOutdatedRooms(olderThan: Date): Promise<RoomKey[]> {
-		return this.#redis.zrangebyscore(this.#key("rooms"), "-inf", `(${olderThan.getTime()}`);
+	async listOutdatedMogomogos(olderThan: Date): Promise<MogomogoKey[]> {
+		return this.#redis.zrangebyscore(this.#key("mogomogos"), "-inf", `(${olderThan.getTime()}`);
 	}
 
 	// #endregion

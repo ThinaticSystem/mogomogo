@@ -13,11 +13,11 @@ A library for one-to-many audio (and video) streaming over a WebRTC server (SFU)
 
 Mogomogo is split into three layers, each replaceable:
 
-| Layer                         | Interface                                | Bundled                                      |
-| ----------------------------- | ---------------------------------------- | -------------------------------------------- |
-| WebRTC server (SFU)           | `WebRtcServerProvider`                   | `mogomogo/cf-realtime` (Cloudflare Realtime) |
-| Storage of sessions and rooms | `StorageProvider`                        | `MemoryStorageProvider`, `mogomogo/redis`    |
-| Browser ⇄ your backend        | `MutteringTransport`, `TappingTransport` | (your API)                                   |
+| Layer                             | Interface                                | Bundled                                      |
+| --------------------------------- | ---------------------------------------- | -------------------------------------------- |
+| WebRTC server (SFU)               | `WebRtcServerProvider`                   | `mogomogo/cf-realtime` (Cloudflare Realtime) |
+| Storage of sessions and mogomogos | `StorageProvider`                        | `MemoryStorageProvider`, `mogomogo/redis`    |
+| Browser ⇄ your backend            | `MutteringTransport`, `TappingTransport` | (your API)                                   |
 
 Your application only decides **who may do what** (authentication, blocking, ...)
 and forwards the requests. Mogomogo never stores who the users are.
@@ -41,31 +41,31 @@ const mogomogo = new Mogomogo({
 });
 ```
 
-A **room** is identified by a key of your application (a user ID, a channel ID, ...).
-At most one mutterer mutters in a room at a time. Expose these through your API after authentication:
+A **mogomogo** is identified by a key of your application (a user ID, a channel ID, ...).
+At most one mutterer mutters in a mogomogo at a time. Expose these through your API after authentication:
 
 ```ts
-// The owner of the room
-const { session, toBrowser } = await mogomogo.openRoom({ roomKey, fromBrowser });
-await mogomogo.keepMutteringAlive({ mogomogoSessionId, roomKey }); // => { tappersCount }
-await mogomogo.stopMuttering({ mogomogoSessionId }); // => { closedRoomKey }
-await mogomogo.closeRoom({ roomKey }); // whoever is muttering
+// The owner of the mogomogo
+const { session, toBrowser } = await mogomogo.openMogomogo({ mogomogoKey, fromBrowser });
+await mogomogo.keepMutteringAlive({ mogomogoSessionId, mogomogoKey }); // => { tappersCount }
+await mogomogo.stopMuttering({ mogomogoSessionId }); // => { closedMogomogoKey }
+await mogomogo.closeMogomogo({ mogomogoKey }); // whoever is muttering
 
 // Anyone you allow. The tapper session is linked to nobody, and nobody is notified.
-const { session, toBrowser } = await mogomogo.joinRoom({ roomKey });
+const { session, toBrowser } = await mogomogo.tapMogomogo({ mogomogoKey });
 await mogomogo.renegotiateTapperSession({ mogomogoSessionId, sessionDescription });
 await mogomogo.keepTappingAlive({ mogomogoSessionId }); // => { isMuttererActive, tappersCount }
 await mogomogo.stopTapping({ mogomogoSessionId });
 
 // Public state
-await mogomogo.getRoom({ roomKey }); // => { isOpen, tappersCount }
-await mogomogo.listOpenRooms({ limit: 100 }); // => roomKey[]
+await mogomogo.getMogomogo({ mogomogoKey }); // => { isOpen, tappersCount }
+await mogomogo.listOpenMogomogos({ limit: 100 }); // => mogomogoKey[]
 
 // Periodically (only one process runs it when the storage supports `tryLock()`)
-const { closedRoomKeys } = await mogomogo.cleanUpOutdatedSessions();
+const { closedMogomogoKeys } = await mogomogo.cleanUpOutdatedSessions();
 ```
 
-Without rooms, `startMuttering()` / `startTapping({ muttererMogomogoSessionId })` work on sessions directly.
+Without mogomogos, `startMuttering()` / `startTapping({ muttererMogomogoSessionId })` work on sessions directly.
 
 ### Browser
 
@@ -76,7 +76,7 @@ import { listAudioInputDevices, MutteringSession, TappingSession } from "mogomog
 // noise suppression, auto gain control or DTX; stereo Opus at a high bitrate) and keeps alive.
 const muttering = await MutteringSession.start({
 	transport: {
-		start: (request) => api("open-room", request), // => { mogomogoSessionId, sessionDescription }
+		start: (request) => api("open-mogomogo", request), // => { mogomogoSessionId, sessionDescription }
 		keepAlive: (request) => api("keep-muttering-alive", request), // => { isActive, tappersCount }
 		stop: (request) => api("stop-muttering", request),
 	},
@@ -101,7 +101,7 @@ await muttering.stop();
 // Tap. Plays the stream and keeps alive.
 const tapping = await TappingSession.start({
 	transport: {
-		start: () => api("join-room", { roomKey }), // => { mogomogoSessionId, tracks, ... }
+		start: () => api("tap-mogomogo", { mogomogoKey }), // => { mogomogoSessionId, tracks, ... }
 		renegotiate: (request) => api("renegotiate", request),
 		keepAlive: (request) => api("keep-tapping-alive", request), // => { isActive, tappersCount }
 		stop: (request) => api("stop-tapping", request),

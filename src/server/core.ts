@@ -1,15 +1,15 @@
 import type {
 	MogomogoSessionId,
 	MuttererSession,
-	Room,
-	RoomKey,
+	MogomogoRecord,
+	MogomogoKey,
 	StorageProvider,
 	TapperSession,
 } from "./storage-provider/interface.ts";
 import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "./types.ts";
 import type { WebRtcServerProvider } from "./web-rtc-server-provider/interface.ts";
 
-import { MogomogoRoomNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
+import { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
 
 export interface MogomogoConfig {
 	debugMode?: boolean;
@@ -31,8 +31,8 @@ export interface MogomogoConfig {
  * - A **mutterer** publishes audio (and/or video) tracks.
  * - **Tappers** pull the tracks of a mutterer.
  *
- * A **room** is a place identified by an application-defined key (e.g. a user ID, a channel ID)
- * where at most one mutterer mutters at a time. Rooms are optional:
+ * A **mogomogo** is a place identified by an application-defined key (e.g. a user ID, a channel ID)
+ * where at most one mutterer mutters at a time. Mogomogos are optional:
  * the session-level methods ({@link Mogomogo.startMuttering} etc.) can be used without them.
  *
  * Mogomogo deliberately knows nothing about users:
@@ -118,18 +118,18 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			tracks: readonly PublishedTrack[];
 		};
 	}) {
-		return this.#startMuttering({ fromBrowser, roomKey: undefined });
+		return this.#startMuttering({ fromBrowser, mogomogoKey: undefined });
 	}
 
 	async #startMuttering({
 		fromBrowser,
-		roomKey,
+		mogomogoKey,
 	}: {
 		fromBrowser: {
 			sessionDescription: SessionDescriptionSdp;
 			tracks: readonly PublishedTrack[];
 		};
-		roomKey: RoomKey | undefined;
+		mogomogoKey: MogomogoKey | undefined;
 	}) {
 		const session = await this.#createSession();
 
@@ -144,7 +144,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		await this.#storageProvider.saveMuttererSession(session.mogomogoSessionId, {
 			webRtcServerSessionId: session.webRtcServerSessionId,
 			tracks: fromBrowser.tracks,
-			roomKey,
+			mogomogoKey,
 			createdAt: now,
 			lastActiveAt: now,
 		});
@@ -219,31 +219,34 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 
 	/**
 	 * Keep the mutterer session alive. Call this more often than `sessionTimeout`.
-	 * @param opts.roomKey When given, the session must be muttering in this room
+	 * @param opts.mogomogoKey When given, the session must be muttering in this mogomogo
 	 *                     (useful to check that the session belongs to the requesting user)
 	 * @returns The number of active tappers
 	 * @throws {@link MogomogoSessionNotFoundError} When the session has already timed out or stopped,
-	 *                                              or is not muttering in {@link opts.roomKey}
+	 *                                              or is not muttering in {@link opts.mogomogoKey}
 	 */
 	async keepMutteringAlive({
 		mogomogoSessionId,
-		roomKey,
+		mogomogoKey,
 	}: {
 		mogomogoSessionId: string;
-		roomKey?: RoomKey | undefined;
+		mogomogoKey?: MogomogoKey | undefined;
 	}) {
 		const session = await this.#loadActiveMuttererSession(mogomogoSessionId);
-		if (roomKey !== undefined && session.roomKey !== roomKey)
+		if (mogomogoKey !== undefined && session.mogomogoKey !== mogomogoKey)
 			throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
 		const now = this.#config.now();
 		await this.#storageProvider.touchMuttererSession(mogomogoSessionId, now);
-		if (session.roomKey !== undefined) {
-			const room = await this.#storageProvider.loadRoom(session.roomKey);
-			// The room has been taken over by another mutterer
-			if (room?.muttererMogomogoSessionId !== mogomogoSessionId)
+		if (session.mogomogoKey !== undefined) {
+			const record = await this.#storageProvider.loadMogomogo(session.mogomogoKey);
+			// The mogomogo has been taken over by another mutterer
+			if (record?.muttererMogomogoSessionId !== mogomogoSessionId)
 				throw new MogomogoSessionNotFoundError(mogomogoSessionId);
-			await this.#storageProvider.saveRoom(session.roomKey, { ...room, lastActiveAt: now });
+			await this.#storageProvider.saveMogomogo(session.mogomogoKey, {
+				...record,
+				lastActiveAt: now,
+			});
 		}
 
 		return {
@@ -305,8 +308,8 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		mogomogoSessionId: string;
 		sessionDescription?: SessionDescriptionSdp | undefined;
 	}): Promise<{
-		/** The room closed by this, if the session was muttering in a room */
-		closedRoomKey: RoomKey | null;
+		/** The mogomogo closed by this, if the session was muttering in a mogomogo */
+		closedMogomogoKey: MogomogoKey | null;
 	}> {
 		const muttererSession = await this.#storageProvider.loadMuttererSession(mogomogoSessionId);
 		if (!muttererSession) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
@@ -322,18 +325,18 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			await this.#storageProvider.deleteMuttererSession(mogomogoSessionId);
 		}
 
-		if (muttererSession.roomKey === undefined) return { closedRoomKey: null };
-		const room = await this.#storageProvider.loadRoom(muttererSession.roomKey);
-		if (room?.muttererMogomogoSessionId !== mogomogoSessionId) return { closedRoomKey: null };
-		await this.#storageProvider.deleteRoom(muttererSession.roomKey);
-		return { closedRoomKey: muttererSession.roomKey };
+		if (muttererSession.mogomogoKey === undefined) return { closedMogomogoKey: null };
+		const record = await this.#storageProvider.loadMogomogo(muttererSession.mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== mogomogoSessionId) return { closedMogomogoKey: null };
+		await this.#storageProvider.deleteMogomogo(muttererSession.mogomogoKey);
+		return { closedMogomogoKey: muttererSession.mogomogoKey };
 	}
 
 	/**
 	 * Stop pulling and forget the tapper session
 	 * @param opts.sessionDescription The answer of the browser after removing the tracks.
 	 *                                Omit it when the browser has already closed the connection.
-	 * @returns Which mutterer the tapper was listening to (and its room, if any) and how many tappers it has now,
+	 * @returns Which mutterer the tapper was listening to (and its mogomogo, if any) and how many tappers it has now,
 	 *          e.g. to tell the mutterer at once instead of at its next keep-alive
 	 * @throws {@link MogomogoSessionNotFoundError}
 	 */
@@ -345,7 +348,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		sessionDescription?: SessionDescriptionSdp | undefined;
 	}): Promise<{
 		muttererMogomogoSessionId: MogomogoSessionId;
-		roomKey: RoomKey | null;
+		mogomogoKey: MogomogoKey | null;
 		tappersCount: number;
 	}> {
 		const tapperSession = await this.#storageProvider.loadTapperSession(mogomogoSessionId);
@@ -367,36 +370,36 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			await this.#storageProvider.loadMuttererSession(muttererMogomogoSessionId);
 		return {
 			muttererMogomogoSessionId,
-			roomKey: muttererSession?.roomKey ?? null,
+			mogomogoKey: muttererSession?.mogomogoKey ?? null,
 			tappersCount: await this.countTappers({ muttererMogomogoSessionId }),
 		};
 	}
 
-	// #region Rooms
+	// #region Mogomogos
 
 	/**
-	 * Open a room and start publishing tracks of the browser in it.
-	 * The mutterer already muttering in the room (e.g. in another tab) is stopped.
+	 * Open a mogomogo and start publishing tracks of the browser in it.
+	 * The mutterer already muttering in the mogomogo (e.g. in another tab) is stopped.
 	 */
-	async openRoom({
-		roomKey,
+	async openMogomogo({
+		mogomogoKey,
 		fromBrowser,
 	}: {
-		roomKey: RoomKey;
+		mogomogoKey: MogomogoKey;
 		fromBrowser: {
 			sessionDescription: SessionDescriptionSdp;
 			tracks: readonly PublishedTrack[];
 		};
 	}) {
-		const previous = await this.#storageProvider.loadRoom(roomKey);
+		const previous = await this.#storageProvider.loadMogomogo(mogomogoKey);
 		if (previous) {
 			await this.#forceStopMuttering(previous.muttererMogomogoSessionId);
 		}
 
-		const result = await this.#startMuttering({ fromBrowser, roomKey });
+		const result = await this.#startMuttering({ fromBrowser, mogomogoKey });
 
 		const now = this.#config.now();
-		await this.#storageProvider.saveRoom(roomKey, {
+		await this.#storageProvider.saveMogomogo(mogomogoKey, {
 			muttererMogomogoSessionId: result.session.mogomogoSessionId,
 			openedAt: now,
 			lastActiveAt: now,
@@ -406,63 +409,69 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	}
 
 	/**
-	 * Close the room whoever is muttering in it
-	 * @returns Whether the room was open
+	 * Close the mogomogo whoever is muttering in it
+	 * @returns Whether the mogomogo was open
 	 */
-	async closeRoom({ roomKey }: { roomKey: RoomKey }): Promise<{ wasOpen: boolean }> {
-		const room = await this.#storageProvider.loadRoom(roomKey);
-		if (!room) return { wasOpen: false };
+	async closeMogomogo({
+		mogomogoKey,
+	}: {
+		mogomogoKey: MogomogoKey;
+	}): Promise<{ wasOpen: boolean }> {
+		const record = await this.#storageProvider.loadMogomogo(mogomogoKey);
+		if (!record) return { wasOpen: false };
 
-		const wasOpen = this.#isActive(room);
-		await this.#forceStopMuttering(room.muttererMogomogoSessionId);
-		await this.#storageProvider.deleteRoom(roomKey);
+		const wasOpen = this.#isActive(record);
+		await this.#forceStopMuttering(record.muttererMogomogoSessionId);
+		await this.#storageProvider.deleteMogomogo(mogomogoKey);
 		return { wasOpen };
 	}
 
-	/** Whether someone is muttering in the room, and the number of its active tappers */
-	async getRoom({ roomKey }: { roomKey: RoomKey }): Promise<{
+	/** Whether someone is muttering in the mogomogo, and the number of its active tappers */
+	async getMogomogo({ mogomogoKey }: { mogomogoKey: MogomogoKey }): Promise<{
 		isOpen: boolean;
 		tappersCount: number;
 	}> {
-		const room = await this.#loadActiveRoom(roomKey);
-		if (!room) return { isOpen: false, tappersCount: 0 };
+		const record = await this.#loadActiveMogomogo(mogomogoKey);
+		if (!record) return { isOpen: false, tappersCount: 0 };
 		return {
 			isOpen: true,
 			tappersCount: await this.countTappers({
-				muttererMogomogoSessionId: room.muttererMogomogoSessionId,
+				muttererMogomogoSessionId: record.muttererMogomogoSessionId,
 			}),
 		};
 	}
 
-	/** Keys of the open rooms, the most recently active first */
-	async listOpenRooms({ limit = 100 }: { limit?: number } = {}): Promise<RoomKey[]> {
-		return this.#storageProvider.listActiveRooms({ activeSince: this.#activeSince(), limit });
+	/** Keys of the open mogomogos, the most recently active first */
+	async listOpenMogomogos({ limit = 100 }: { limit?: number } = {}): Promise<MogomogoKey[]> {
+		return this.#storageProvider.listActiveMogomogos({ activeSince: this.#activeSince(), limit });
 	}
 
 	/**
-	 * Start pulling the tracks of the mutterer muttering in the room
+	 * Start pulling the tracks of the mutterer muttering in the mogomogo
 	 *
 	 * The tapper session is not linked to anyone. Nobody is notified.
-	 * @throws {@link MogomogoRoomNotFoundError} When nobody is muttering in the room
+	 * @throws {@link MogomogoNotFoundError} When nobody is muttering in the mogomogo
 	 */
-	async joinRoom({ roomKey }: { roomKey: RoomKey }) {
-		const room = await this.#loadActiveRoom(roomKey);
-		if (!room) throw new MogomogoRoomNotFoundError(roomKey);
+	async tapMogomogo({ mogomogoKey }: { mogomogoKey: MogomogoKey }) {
+		const record = await this.#loadActiveMogomogo(mogomogoKey);
+		if (!record) throw new MogomogoNotFoundError(mogomogoKey);
 		try {
-			return await this.startTapping({ muttererMogomogoSessionId: room.muttererMogomogoSessionId });
+			return await this.startTapping({
+				muttererMogomogoSessionId: record.muttererMogomogoSessionId,
+			});
 		} catch (error) {
 			if (error instanceof MogomogoSessionNotFoundError)
-				throw new MogomogoRoomNotFoundError(roomKey, { cause: error });
+				throw new MogomogoNotFoundError(mogomogoKey, { cause: error });
 			throw error;
 		}
 	}
 
-	async #loadActiveRoom(roomKey: RoomKey): Promise<Room | null> {
-		const room = await this.#storageProvider.loadRoom(roomKey);
-		if (!room || !this.#isActive(room)) return null;
-		if (!(await this.isMutteringActive({ mogomogoSessionId: room.muttererMogomogoSessionId })))
+	async #loadActiveMogomogo(mogomogoKey: MogomogoKey): Promise<MogomogoRecord | null> {
+		const record = await this.#storageProvider.loadMogomogo(mogomogoKey);
+		if (!record || !this.#isActive(record)) return null;
+		if (!(await this.isMutteringActive({ mogomogoSessionId: record.muttererMogomogoSessionId })))
 			return null;
-		return room;
+		return record;
 	}
 
 	/** Stop the mutterer session without renegotiation, ignoring a session already gone */
@@ -477,31 +486,33 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	// #endregion
 
 	/**
-	 * Forget sessions and rooms which have timed out. Call this periodically.
+	 * Forget sessions and mogomogos which have timed out. Call this periodically.
 	 *
 	 * When the storage provider implements `tryLock()`, only one process does it at a time,
 	 * and the others return immediately.
 	 *
 	 * NOTE: This only cleans up the storage.
 	 *       The WebRTC server is expected to discard its sessions which have no traffic by itself.
-	 * @returns Keys of the rooms closed because their mutterer stopped keeping alive
-	 *          (e.g. to tell the users that the room has been closed)
+	 * @returns Keys of the mogomogos closed because their mutterer stopped keeping alive
+	 *          (e.g. to tell the users that the mogomogo has been closed)
 	 */
-	async cleanUpOutdatedSessions(): Promise<{ closedRoomKeys: RoomKey[] }> {
+	async cleanUpOutdatedSessions(): Promise<{ closedMogomogoKeys: MogomogoKey[] }> {
 		const locked =
 			(await this.#storageProvider.tryLock?.(
 				"cleanUpOutdatedSessions",
 				Math.max(this.#config.sessionTimeout / 2, 1_000),
 			)) ?? true;
-		if (!locked) return { closedRoomKeys: [] };
+		if (!locked) return { closedMogomogoKeys: [] };
 
 		const olderThan = this.#activeSince();
-		const closedRoomKeys = await this.#storageProvider.listOutdatedRooms(olderThan);
-		await Promise.all(closedRoomKeys.map((roomKey) => this.#storageProvider.deleteRoom(roomKey)));
+		const closedMogomogoKeys = await this.#storageProvider.listOutdatedMogomogos(olderThan);
+		await Promise.all(
+			closedMogomogoKeys.map((mogomogoKey) => this.#storageProvider.deleteMogomogo(mogomogoKey)),
+		);
 		await Promise.all([
 			this.#storageProvider.deleteOutdatedMuttererSessions(olderThan),
 			this.#storageProvider.deleteOutdatedTapperSessions(olderThan),
 		]);
-		return { closedRoomKeys };
+		return { closedMogomogoKeys };
 	}
 }

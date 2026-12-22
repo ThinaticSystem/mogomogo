@@ -26,7 +26,7 @@ const abortError = () => new DOMException("The operation was aborted", "AbortErr
  * after checking who the user is.
  */
 export interface MutteringTransport {
-	/** `Mogomogo#openRoom()` (or `startMuttering()`) */
+	/** `Mogomogo#openMogomogo()` (or `startMuttering()`) */
 	start(request: { sessionDescription: SessionDescription; tracks: PublishedTrack[] }): Promise<{
 		mogomogoSessionId: string;
 		sessionDescription: SessionDescription;
@@ -53,7 +53,7 @@ export interface MutteringTransport {
  * Forward each request to your backend, which calls the method of `Mogomogo` written in the comment.
  */
 export interface TappingTransport {
-	/** `Mogomogo#joinRoom()` (or `startTapping()`) */
+	/** `Mogomogo#tapMogomogo()` (or `startTapping()`) */
 	start(): Promise<
 		{
 			mogomogoSessionId: string;

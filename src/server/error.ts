@@ -16,13 +16,13 @@ export class MogomogoSessionNotFoundError extends MogomogoError {
 	}
 }
 
-/** No mutterer is muttering in the room */
-export class MogomogoRoomNotFoundError extends MogomogoError {
-	readonly roomKey: string;
+/** No mutterer is muttering in the mogomogo */
+export class MogomogoNotFoundError extends MogomogoError {
+	readonly mogomogoKey: string;
 
-	constructor(roomKey: string, options?: ErrorOptions) {
-		super(`Mogomogo room not found: ${roomKey}`, options);
-		this.name = "MogomogoRoomNotFoundError";
-		this.roomKey = roomKey;
+	constructor(mogomogoKey: string, options?: ErrorOptions) {
+		super(`Mogomogo not found: ${mogomogoKey}`, options);
+		this.name = "MogomogoNotFoundError";
+		this.mogomogoKey = mogomogoKey;
 	}
 }

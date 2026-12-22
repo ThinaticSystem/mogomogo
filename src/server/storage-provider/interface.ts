@@ -4,13 +4,13 @@ import type { PublishedTrack } from "../types.ts";
 // #region Schema
 export type MogomogoSessionId = string;
 export type WebRtcServerSessionId = string;
-/** Application-defined key of a room (e.g. the ID of the user who owns the room) */
-export type RoomKey = string;
+/** Application-defined key of a mogomogo (e.g. the ID of the user who owns the mogomogo) */
+export type MogomogoKey = string;
 export interface MuttererSession {
 	webRtcServerSessionId: WebRtcServerSessionId;
 	tracks: PublishedTrack[];
-	/** The room this mutterer mutters in, if it was started by `Mogomogo#openRoom()` */
-	roomKey?: RoomKey | undefined;
+	/** The mogomogo this mutterer mutters in, if it was started by `Mogomogo#openMogomogo()` */
+	mogomogoKey?: MogomogoKey | undefined;
 	createdAt: Date;
 	/** Updated by keep-alive. A session not updated for a while is regarded as gone. */
 	lastActiveAt: Date;
@@ -28,10 +28,10 @@ export interface TapperSession {
 	lastActiveAt: Date;
 }
 /**
- * A room: a place identified by an application-defined key where at most one mutterer mutters at a time
+ * A mogomogo: a place identified by an application-defined key where at most one mutterer mutters at a time
  */
-export interface Room {
-	/** The mutterer session muttering in the room */
+export interface MogomogoRecord {
+	/** The mutterer session muttering in the mogomogo */
 	muttererMogomogoSessionId: MogomogoSessionId;
 	openedAt: Date;
 	/** Updated together with the mutterer session by keep-alive */
@@ -76,16 +76,16 @@ export interface StorageProvider {
 	/** Delete tapper sessions whose {@link TapperSession.lastActiveAt} is older than {@link olderThan} */
 	deleteOutdatedTapperSessions(olderThan: Date): Promise<void>;
 
-	saveRoom(roomKey: RoomKey, room: ReadonlyRecursive<Room>): Promise<void>;
-	loadRoom(roomKey: RoomKey): Promise<null | Room>;
-	deleteRoom(roomKey: RoomKey): Promise<void>;
+	saveMogomogo(mogomogoKey: MogomogoKey, record: ReadonlyRecursive<MogomogoRecord>): Promise<void>;
+	loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord>;
+	deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void>;
 	/**
-	 * Keys of rooms whose {@link Room.lastActiveAt} is not older than {@link opts.activeSince},
+	 * Keys of mogomogos whose {@link MogomogoRecord.lastActiveAt} is not older than {@link opts.activeSince},
 	 * the most recently active first
 	 */
-	listActiveRooms(opts: { activeSince: Date; limit: number }): Promise<RoomKey[]>;
-	/** Keys of rooms whose {@link Room.lastActiveAt} is older than {@link olderThan} */
-	listOutdatedRooms(olderThan: Date): Promise<RoomKey[]>;
+	listActiveMogomogos(opts: { activeSince: Date; limit: number }): Promise<MogomogoKey[]>;
+	/** Keys of mogomogos whose {@link MogomogoRecord.lastActiveAt} is older than {@link olderThan} */
+	listOutdatedMogomogos(olderThan: Date): Promise<MogomogoKey[]>;
 
 	/**
 	 * Optional. Take a lock shared by every process using the same storage.

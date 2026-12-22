@@ -20,7 +20,7 @@ for (const [name, create] of providers) {
 			await storage.saveMuttererSession("m1", {
 				webRtcServerSessionId: "w1",
 				tracks: [{ trackName: "audio", mid: "0" }],
-				roomKey: "room1",
+				mogomogoKey: "mogomogo1",
 				createdAt: t(0),
 				lastActiveAt: t(0),
 			});
@@ -28,7 +28,7 @@ for (const [name, create] of providers) {
 			expect(await storage.loadMuttererSession("m1")).toEqual({
 				webRtcServerSessionId: "w1",
 				tracks: [{ trackName: "audio", mid: "0" }],
-				roomKey: "room1",
+				mogomogoKey: "mogomogo1",
 				createdAt: t(0),
 				lastActiveAt: t(5),
 			});
@@ -58,31 +58,37 @@ for (const [name, create] of providers) {
 			expect(await storage.countTapperSessions("other", { activeSince: t(0) })).toBe(0);
 		});
 
-		test("lists rooms by activity", async ({ expect }) => {
+		test("lists mogomogos by activity", async ({ expect }) => {
 			const storage = create();
 			for (const [key, seconds] of [
 				["a", 0],
 				["b", 20],
 				["c", 10],
 			] as const) {
-				await storage.saveRoom(key, {
+				await storage.saveMogomogo(key, {
 					muttererMogomogoSessionId: `m-${key}`,
 					openedAt: t(0),
 					lastActiveAt: t(seconds),
 				});
 			}
-			expect(await storage.listActiveRooms({ activeSince: t(5), limit: 10 })).toEqual(["b", "c"]);
-			expect(await storage.listActiveRooms({ activeSince: t(0), limit: 1 })).toEqual(["b"]);
-			expect(await storage.listOutdatedRooms(t(10))).toEqual(["a"]);
-			expect(await storage.loadRoom("c")).toEqual({
+			expect(await storage.listActiveMogomogos({ activeSince: t(5), limit: 10 })).toEqual([
+				"b",
+				"c",
+			]);
+			expect(await storage.listActiveMogomogos({ activeSince: t(0), limit: 1 })).toEqual(["b"]);
+			expect(await storage.listOutdatedMogomogos(t(10))).toEqual(["a"]);
+			expect(await storage.loadMogomogo("c")).toEqual({
 				muttererMogomogoSessionId: "m-c",
 				openedAt: t(0),
 				lastActiveAt: t(10),
 			});
 
-			await storage.deleteRoom("b");
-			expect(await storage.loadRoom("b")).toBeNull();
-			expect(await storage.listActiveRooms({ activeSince: t(0), limit: 10 })).toEqual(["c", "a"]);
+			await storage.deleteMogomogo("b");
+			expect(await storage.loadMogomogo("b")).toBeNull();
+			expect(await storage.listActiveMogomogos({ activeSince: t(0), limit: 10 })).toEqual([
+				"c",
+				"a",
+			]);
 		});
 
 		if (name === "RedisStorageProvider") {

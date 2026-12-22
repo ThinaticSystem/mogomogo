@@ -6,8 +6,8 @@ export type { MogomogoConfig } from "./server/core.ts";
 export type {
 	MogomogoSessionId,
 	MuttererSession,
-	Room,
-	RoomKey,
+	MogomogoRecord,
+	MogomogoKey,
 	StorageProvider,
 	TapperSession,
 	WebRtcServerSessionId,
@@ -18,7 +18,7 @@ export type { WebRtcServerProvider } from "./server/web-rtc-server-provider/inte
 export { Mogomogo } from "./server/core.ts";
 export {
 	MogomogoError,
-	MogomogoRoomNotFoundError,
+	MogomogoNotFoundError,
 	MogomogoSessionNotFoundError,
 } from "./server/error.ts";
 export { StorageProviderError } from "./server/storage-provider/interface.ts";

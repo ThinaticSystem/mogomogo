@@ -25,8 +25,8 @@ await Promise.all([
 const api = await runWithEnvironmentVariables(async function* () {
 	const env = yield* getEnvironmentVariables();
 
-	// Rooms are not used in this example, so they are kept in memory
-	const rooms = new MemoryStorageProvider();
+	// Mogomogos are not used in this example, so they are kept in memory
+	const mogomogos = new MemoryStorageProvider();
 	const mgmg = new Mogomogo({
 		webRtcServerProvider: new CfRealtimeWebRtcServerProvider({
 			apiToken: env.CLOUDFLARE_SFU_APP_API_TOKEN,
@@ -85,11 +85,11 @@ const api = await runWithEnvironmentVariables(async function* () {
 					({ lastActiveAt }) => lastActiveAt.getTime() < olderThan.getTime(),
 				);
 			},
-			saveRoom: (roomKey, room) => rooms.saveRoom(roomKey, room),
-			loadRoom: (roomKey) => rooms.loadRoom(roomKey),
-			deleteRoom: (roomKey) => rooms.deleteRoom(roomKey),
-			listActiveRooms: (opts) => rooms.listActiveRooms(opts),
-			listOutdatedRooms: (olderThan) => rooms.listOutdatedRooms(olderThan),
+			saveMogomogo: (mogomogoKey, record) => mogomogos.saveMogomogo(mogomogoKey, record),
+			loadMogomogo: (mogomogoKey) => mogomogos.loadMogomogo(mogomogoKey),
+			deleteMogomogo: (mogomogoKey) => mogomogos.deleteMogomogo(mogomogoKey),
+			listActiveMogomogos: (opts) => mogomogos.listActiveMogomogos(opts),
+			listOutdatedMogomogos: (olderThan) => mogomogos.listOutdatedMogomogos(olderThan),
 		},
 		config: {
 			debugMode: true,

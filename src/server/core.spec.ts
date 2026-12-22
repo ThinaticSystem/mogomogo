@@ -3,7 +3,7 @@ import type { WebRtcServerProvider } from "./web-rtc-server-provider/interface.t
 import { suite, test } from "vitest";
 
 import { Mogomogo } from "./core.ts";
-import { MogomogoRoomNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
+import { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
 import { MemoryStorageProvider } from "./storage-provider/provider/memory/provider.ts";
 
 const createFakeWebRtcServerProvider = () => {
@@ -73,26 +73,27 @@ suite.concurrent("Mogomogo", () => {
 			await mogomogo.stopTapping({ mogomogoSessionId: tapperA.session.mogomogoSessionId }),
 		).toEqual({
 			muttererMogomogoSessionId: id,
-			roomKey: null,
+			mogomogoKey: null,
 			tappersCount: 1,
 		});
 		expect(await mogomogo.countTappers({ muttererMogomogoSessionId: id })).toBe(1);
 	});
 
-	test("tells which room lost a tapper", async ({ expect }) => {
+	test("tells which mogomogo lost a tapper", async ({ expect }) => {
 		const { mogomogo } = setup();
-		await mogomogo.openRoom({
-			roomKey: "room-a",
+		await mogomogo.openMogomogo({
+			mogomogoKey: "mogomogo-a",
 			fromBrowser: {
 				sessionDescription: { sdp: "offer-sdp" },
 				tracks: [{ trackName: "audio", mid: "0" }],
 			},
 		});
-		const tapper = await mogomogo.joinRoom({ roomKey: "room-a" });
+		const tapper = await mogomogo.tapMogomogo({ mogomogoKey: "mogomogo-a" });
 
 		expect(
-			(await mogomogo.stopTapping({ mogomogoSessionId: tapper.session.mogomogoSessionId })).roomKey,
-		).toBe("room-a");
+			(await mogomogo.stopTapping({ mogomogoSessionId: tapper.session.mogomogoSessionId }))
+				.mogomogoKey,
+		).toBe("mogomogo-a");
 	});
 
 	test("does not count tappers which have timed out", async ({ expect }) => {
@@ -174,10 +175,10 @@ suite.concurrent("Mogomogo", () => {
 		);
 	});
 
-	test("opens a room and lets tappers join it by its key", async ({ expect }) => {
+	test("opens a mogomogo and lets tappers join it by its key", async ({ expect }) => {
 		const { mogomogo } = setup();
-		const opened = await mogomogo.openRoom({
-			roomKey: "alice",
+		const opened = await mogomogo.openMogomogo({
+			mogomogoKey: "alice",
 			fromBrowser: {
 				sessionDescription: { sdp: "offer-sdp" },
 				tracks: [{ trackName: "a", mid: "0" }],
@@ -185,36 +186,39 @@ suite.concurrent("Mogomogo", () => {
 		});
 		const muttererId = opened.session.mogomogoSessionId;
 
-		const tapper = await mogomogo.joinRoom({ roomKey: "alice" });
+		const tapper = await mogomogo.tapMogomogo({ mogomogoKey: "alice" });
 		expect(tapper.toBrowser.requiresImmediateRenegotiation).toBe(true);
-		expect(await mogomogo.getRoom({ roomKey: "alice" })).toEqual({ isOpen: true, tappersCount: 1 });
-		expect(await mogomogo.listOpenRooms()).toEqual(["alice"]);
+		expect(await mogomogo.getMogomogo({ mogomogoKey: "alice" })).toEqual({
+			isOpen: true,
+			tappersCount: 1,
+		});
+		expect(await mogomogo.listOpenMogomogos()).toEqual(["alice"]);
 		expect(
-			await mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, roomKey: "alice" }),
+			await mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, mogomogoKey: "alice" }),
 		).toEqual({ tappersCount: 1 });
 
 		await expect(
-			mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, roomKey: "bob" }),
+			mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, mogomogoKey: "bob" }),
 		).rejects.toBeInstanceOf(MogomogoSessionNotFoundError);
-		await expect(mogomogo.joinRoom({ roomKey: "bob" })).rejects.toBeInstanceOf(
-			MogomogoRoomNotFoundError,
+		await expect(mogomogo.tapMogomogo({ mogomogoKey: "bob" })).rejects.toBeInstanceOf(
+			MogomogoNotFoundError,
 		);
 
 		expect(await mogomogo.stopMuttering({ mogomogoSessionId: muttererId })).toEqual({
-			closedRoomKey: "alice",
+			closedMogomogoKey: "alice",
 		});
-		expect(await mogomogo.getRoom({ roomKey: "alice" })).toEqual({
+		expect(await mogomogo.getMogomogo({ mogomogoKey: "alice" })).toEqual({
 			isOpen: false,
 			tappersCount: 0,
 		});
-		expect(await mogomogo.listOpenRooms()).toEqual([]);
+		expect(await mogomogo.listOpenMogomogos()).toEqual([]);
 	});
 
-	test("replaces the mutterer when the room is opened again", async ({ expect }) => {
+	test("replaces the mutterer when the mogomogo is opened again", async ({ expect }) => {
 		const { mogomogo, closed } = setup();
 		const open = () =>
-			mogomogo.openRoom({
-				roomKey: "alice",
+			mogomogo.openMogomogo({
+				mogomogoKey: "alice",
 				fromBrowser: {
 					sessionDescription: { sdp: "offer-sdp" },
 					tracks: [{ trackName: "a", mid: "0" }],
@@ -236,27 +240,27 @@ suite.concurrent("Mogomogo", () => {
 			tappersCount: 0,
 		});
 
-		expect(await mogomogo.closeRoom({ roomKey: "alice" })).toEqual({ wasOpen: true });
-		expect(await mogomogo.closeRoom({ roomKey: "alice" })).toEqual({ wasOpen: false });
+		expect(await mogomogo.closeMogomogo({ mogomogoKey: "alice" })).toEqual({ wasOpen: true });
+		expect(await mogomogo.closeMogomogo({ mogomogoKey: "alice" })).toEqual({ wasOpen: false });
 	});
 
-	test("reports rooms closed by timeout on clean-up", async ({ expect }) => {
+	test("reports mogomogos closed by timeout on clean-up", async ({ expect }) => {
 		const { mogomogo, advance } = setup();
 		const fromBrowser = {
 			sessionDescription: { sdp: "offer-sdp" },
 			tracks: [{ trackName: "a", mid: "0" }],
 		};
-		await mogomogo.openRoom({ roomKey: "alice", fromBrowser });
+		await mogomogo.openMogomogo({ mogomogoKey: "alice", fromBrowser });
 		advance(6_000);
-		const bob = await mogomogo.openRoom({ roomKey: "bob", fromBrowser });
+		const bob = await mogomogo.openMogomogo({ mogomogoKey: "bob", fromBrowser });
 		advance(6_000);
 		await mogomogo.keepMutteringAlive({ mogomogoSessionId: bob.session.mogomogoSessionId });
 
-		expect(await mogomogo.listOpenRooms()).toEqual(["bob"]);
-		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedRoomKeys: ["alice"] });
-		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedRoomKeys: [] });
-		await expect(mogomogo.joinRoom({ roomKey: "alice" })).rejects.toBeInstanceOf(
-			MogomogoRoomNotFoundError,
+		expect(await mogomogo.listOpenMogomogos()).toEqual(["bob"]);
+		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedMogomogoKeys: ["alice"] });
+		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedMogomogoKeys: [] });
+		await expect(mogomogo.tapMogomogo({ mogomogoKey: "alice" })).rejects.toBeInstanceOf(
+			MogomogoNotFoundError,
 		);
 	});
 });
