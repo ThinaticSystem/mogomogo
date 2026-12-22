@@ -1,8 +1,10 @@
 import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "../server/types.ts";
 import type { AudioProfile } from "./audio.ts";
+import type { ChannelMode, ChannelRouting } from "./channel.ts";
 import type { OpusParameters } from "./sdp.ts";
 
 import { AUDIO_PROFILES, getAudioStream, withMaxBitrate } from "./audio.ts";
+import { routeChannels } from "./channel.ts";
 import { Emitter } from "./emitter.ts";
 import { Mutterer } from "./mutterer.ts";
 import { DEFAULT_RTC_CONFIGURATION } from "./peer.ts";
@@ -186,6 +188,13 @@ export interface MutteringSessionOptions extends KeepAliveOptions {
 	deviceId?: string | undefined;
 	/** Publish this stream instead of capturing one with {@link profile} */
 	stream?: MediaStream | undefined;
+	/**
+	 * Which channels of the input are sent. See {@link ChannelMode}.
+	 * @default "stereo"
+	 */
+	channelMode?: ChannelMode | undefined;
+	/** Creates the `AudioContext` used for the channel modes other than `stereo` */
+	createAudioContext?: (() => AudioContext) | undefined;
 	rtcConfiguration?: RTCConfiguration | undefined;
 	connectionTimeout?: number | undefined;
 	signal?: AbortSignal | undefined;
@@ -205,8 +214,14 @@ export class MutteringSession extends Session<SessionEvents> {
 	readonly #profile: AudioProfile;
 	readonly #mediaDevices: MediaDevices | undefined;
 	readonly #ownsStream: boolean;
+	readonly #createAudioContext: (() => AudioContext) | undefined;
 	readonly mogomogoSessionId: string;
 	#deviceId: string | undefined;
+	/** The stream from the input device (or the given one), before {@link ChannelMode} is applied */
+	#input: MediaStream;
+	#routing: ChannelRouting;
+	/** Serializes the changes of the input and the channel mode */
+	#change: Promise<unknown> = Promise.resolve();
 
 	private constructor(opts: {
 		mutterer: Mutterer;
@@ -217,6 +232,9 @@ export class MutteringSession extends Session<SessionEvents> {
 		mogomogoSessionId: string;
 		deviceId: string | undefined;
 		keepAliveInterval: number | undefined;
+		input: MediaStream;
+		routing: ChannelRouting;
+		createAudioContext: (() => AudioContext) | undefined;
 	}) {
 		super({
 			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
@@ -228,6 +246,9 @@ export class MutteringSession extends Session<SessionEvents> {
 		this.#ownsStream = opts.ownsStream;
 		this.mogomogoSessionId = opts.mogomogoSessionId;
 		this.#deviceId = opts.deviceId;
+		this.#input = opts.input;
+		this.#routing = opts.routing;
+		this.#createAudioContext = opts.createAudioContext;
 
 		this.#mutterer.onConnectionStateChange((state) => {
 			if (state === "failed") void this.end("connectionFailed");
@@ -245,6 +266,8 @@ export class MutteringSession extends Session<SessionEvents> {
 		maxBitrate,
 		deviceId,
 		stream: givenStream,
+		channelMode = "stereo",
+		createAudioContext,
 		rtcConfiguration = DEFAULT_RTC_CONFIGURATION,
 		connectionTimeout,
 		keepAliveInterval,
@@ -254,15 +277,17 @@ export class MutteringSession extends Session<SessionEvents> {
 		signal?.throwIfAborted();
 		const profile =
 			maxBitrate === undefined ? baseProfile : withMaxBitrate(baseProfile, maxBitrate);
-		const stream =
+		const input =
 			givenStream ??
 			(await getAudioStream({ profile, deviceId, ...(mediaDevices ? { mediaDevices } : {}) }));
 
 		let mogomogoSessionId: string | undefined;
+		let routing: ChannelRouting | undefined;
 		let mutterer: Mutterer;
 		try {
+			routing = await routeChannels(input, channelMode, { createAudioContext });
 			mutterer = await Mutterer.start({
-				stream,
+				stream: routing.stream,
 				profile,
 				rtcConfiguration,
 				connectionTimeout,
@@ -279,7 +304,8 @@ export class MutteringSession extends Session<SessionEvents> {
 				},
 			});
 		} catch (error) {
-			if (!givenStream) for (const track of stream.getTracks()) track.stop();
+			await routing?.close();
+			if (!givenStream) for (const track of input.getTracks()) track.stop();
 			if (mogomogoSessionId !== undefined)
 				await transport.stop({ mogomogoSessionId }).catch(() => {});
 			throw error;
@@ -294,6 +320,9 @@ export class MutteringSession extends Session<SessionEvents> {
 			mogomogoSessionId: mogomogoSessionId!,
 			deviceId: givenStream ? undefined : deviceId,
 			keepAliveInterval,
+			input,
+			routing,
+			createAudioContext,
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
@@ -308,6 +337,19 @@ export class MutteringSession extends Session<SessionEvents> {
 		return this.#mutterer.stream;
 	}
 
+	/** Which channels of the input are sent */
+	get channelMode(): ChannelMode {
+		return this.#routing.mode;
+	}
+
+	/**
+	 * The number of channels of the input.
+	 * When it is 1 (a mono microphone), every {@link ChannelMode} sends the same sound.
+	 */
+	get inputChannelCount(): number {
+		return this.#routing.inputChannelCount;
+	}
+
 	/** `MediaDeviceInfo.deviceId` of the input device (`undefined`: the default device) */
 	get deviceId(): string | undefined {
 		return this.#deviceId;
@@ -319,19 +361,62 @@ export class MutteringSession extends Session<SessionEvents> {
 
 	/** Switch the input device without interrupting the tappers */
 	async switchInputDevice(deviceId: string | undefined): Promise<void> {
-		const previous = this.#mutterer.stream;
-		const stream = await getAudioStream({
-			profile: this.#profile,
-			deviceId,
-			...(this.#mediaDevices ? { mediaDevices: this.#mediaDevices } : {}),
+		await this.#serialize(async () => {
+			if (!this.#ownsStream)
+				throw new TypeError("The input device cannot be switched for a given stream");
+			const input = await getAudioStream({
+				profile: this.#profile,
+				deviceId,
+				...(this.#mediaDevices ? { mediaDevices: this.#mediaDevices } : {}),
+			});
+			try {
+				await this.#replace(input, this.#routing.mode);
+			} catch (error) {
+				for (const track of input.getTracks()) track.stop();
+				throw error;
+			}
+			this.#deviceId = deviceId;
 		});
-		await this.#mutterer.replaceStream(stream);
-		if (this.#ownsStream) for (const track of previous.getTracks()) track.stop();
-		this.#deviceId = deviceId;
+	}
+
+	/** Change which channels of the input are sent, without interrupting the tappers */
+	async setChannelMode(mode: ChannelMode): Promise<void> {
+		await this.#serialize(async () => {
+			if (mode === this.#routing.mode) return;
+			await this.#replace(this.#input, mode);
+		});
+	}
+
+	async #replace(input: MediaStream, mode: ChannelMode): Promise<void> {
+		const routing = await routeChannels(input, mode, {
+			createAudioContext: this.#createAudioContext,
+		});
+		try {
+			await this.#mutterer.replaceStream(routing.stream);
+		} catch (error) {
+			await routing.close();
+			throw error;
+		}
+		const previousInput = this.#input;
+		const previousRouting = this.#routing;
+		this.#input = input;
+		this.#routing = routing;
+		await previousRouting.close();
+		if (this.#ownsStream && previousInput !== input)
+			for (const track of previousInput.getTracks()) track.stop();
+	}
+
+	#serialize<T>(change: () => Promise<T>): Promise<T> {
+		const result = this.#change.then(change);
+		this.#change = result.catch(() => {});
+		return result;
 	}
 
 	protected async close(): Promise<void> {
-		await this.#mutterer.stop({ stopTracks: this.#ownsStream });
+		await this.#change;
+		await this.#mutterer.stop({ stopTracks: false });
+		await this.#routing.close();
+		if (this.#ownsStream) for (const track of this.#input.getTracks()) track.stop();
 	}
 }
 

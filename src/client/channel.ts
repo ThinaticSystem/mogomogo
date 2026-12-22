@@ -1,0 +1,87 @@
+/**
+ * Which channels of the input are sent
+ *
+ * - `stereo`: L and R as they are
+ * - `mono`: L and R mixed down into one channel
+ * - `left` / `right`: only that channel, sent as mono
+ */
+export type ChannelMode = "stereo" | "mono" | "left" | "right";
+
+export const CHANNEL_MODES = [
+	"stereo",
+	"mono",
+	"left",
+	"right",
+] as const satisfies readonly ChannelMode[];
+
+/** An input stream with its channels routed by {@link routeChannels} */
+export interface ChannelRouting {
+	/** The stream to send */
+	readonly stream: MediaStream;
+	readonly mode: ChannelMode;
+	/**
+	 * The number of channels of the input.
+	 * When it is 1 (a mono microphone), every mode sends the input as is.
+	 */
+	readonly inputChannelCount: number;
+	/** Release the audio processing. The tracks of the input are left as they are. */
+	close(): Promise<void>;
+}
+
+export interface RouteChannelsOptions {
+	/** @default () => new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 }) */
+	createAudioContext?: (() => AudioContext) | undefined;
+}
+
+/**
+ * Pick or mix the channels of an audio input stream
+ *
+ * `stereo`, and any mode for a mono input, return the input as is without audio processing.
+ * The other modes go through Web Audio and return a new one-channel stream.
+ */
+export const routeChannels = async (
+	input: MediaStream,
+	mode: ChannelMode,
+	{
+		createAudioContext = () => new AudioContext({ latencyHint: "interactive", sampleRate: 48_000 }),
+	}: RouteChannelsOptions = {},
+): Promise<ChannelRouting> => {
+	const [track] = input.getAudioTracks();
+	const inputChannelCount = track?.getSettings().channelCount ?? 2;
+	if (!track || mode === "stereo" || inputChannelCount < 2) {
+		return { stream: input, mode, inputChannelCount, close: async () => {} };
+	}
+
+	const context = createAudioContext();
+	const source = context.createMediaStreamSource(input);
+	const destination = context.createMediaStreamDestination();
+	destination.channelCount = 1;
+	destination.channelCountMode = "explicit";
+	// "speakers" mixes stereo down to mono as (L + R) / 2
+	destination.channelInterpretation = "speakers";
+
+	const nodes: AudioNode[] = [source];
+	if (mode === "mono") {
+		source.connect(destination);
+	} else {
+		const splitter = context.createChannelSplitter(2);
+		source.connect(splitter);
+		splitter.connect(destination, mode === "left" ? 0 : 1);
+		nodes.push(splitter);
+	}
+	await context.resume().catch(() => {});
+
+	const stream = destination.stream;
+	for (const output of stream.getAudioTracks()) output.contentHint = track.contentHint;
+
+	return {
+		stream,
+		mode,
+		inputChannelCount,
+		close: async () => {
+			for (const output of stream.getTracks()) output.stop();
+			for (const node of nodes) node.disconnect();
+			await context.close().catch(() => {});
+		},
+	};
+};

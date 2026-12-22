@@ -3,6 +3,7 @@ import type { MutteringTransport, TappingTransport } from "./session.ts";
 import { beforeAll, suite, test, vi } from "vitest";
 
 import {
+	FakeAudioContext,
 	FakeMediaElement,
 	FakePeerConnection,
 	fakeMediaDevices,
@@ -106,6 +107,69 @@ suite("MutteringSession", () => {
 		const ended = new Promise((resolve) => session.on("end", resolve));
 		(session.peerConnection as unknown as FakePeerConnection).setConnectionState("failed");
 		expect(await ended).toBe("connectionFailed");
+	});
+
+	test("sends the channels picked by the channel mode and changes them on the fly", async ({
+		expect,
+	}) => {
+		const { transport } = mutteringTransport();
+		const contexts: FakeAudioContext[] = [];
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			channelMode: "left",
+			createAudioContext: () => {
+				const context = new FakeAudioContext();
+				contexts.push(context);
+				return context as unknown as AudioContext;
+			},
+		});
+		const sender = () =>
+			(
+				(session.peerConnection as unknown as FakePeerConnection).transceivers[0] as {
+					sender: { track: unknown };
+				}
+			).sender;
+
+		expect(session.channelMode).toBe("left");
+		expect(session.inputChannelCount).toBe(2);
+		const left = session.stream.getTracks()[0];
+		expect(sender().track).toBe(left);
+		expect(contexts).toHaveLength(1);
+
+		await session.setChannelMode("stereo");
+		expect(session.channelMode).toBe("stereo");
+		expect(contexts[0]!.state).toBe("closed");
+		const input = session.stream.getTracks()[0] as unknown as { stopped: boolean };
+		expect(sender().track).toBe(input);
+		expect(input.stopped).toBe(false);
+
+		// Switching the device keeps the channel mode
+		await session.setChannelMode("right");
+		await session.switchInputDevice("mic");
+		expect(session.channelMode).toBe("right");
+		expect(input.stopped).toBe(true);
+		expect(contexts).toHaveLength(3);
+		expect(contexts[1]!.state).toBe("closed");
+
+		await session.stop();
+		expect(contexts[2]!.state).toBe("closed");
+		expect((session.stream.getTracks()[0] as unknown as { stopped: boolean }).stopped).toBe(true);
+	});
+
+	test("sends a mono input as is whatever the channel mode", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		const createAudioContext = vi.fn(() => new FakeAudioContext() as unknown as AudioContext);
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices({ channelCount: 1 }),
+			channelMode: "right",
+			createAudioContext,
+		});
+		expect(session.inputChannelCount).toBe(1);
+		await session.setChannelMode("mono");
+		expect(createAudioContext).not.toHaveBeenCalled();
+		await session.stop();
 	});
 
 	test("lists the input devices", async ({ expect }) => {

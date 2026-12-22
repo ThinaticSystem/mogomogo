@@ -16,6 +16,13 @@ export class FakeMediaStreamTrack {
 	readonly kind = "audio";
 	contentHint = "";
 	stopped = false;
+	readonly channelCount: number;
+	constructor(channelCount = 2) {
+		this.channelCount = channelCount;
+	}
+	getSettings() {
+		return { channelCount: this.channelCount };
+	}
 	stop() {
 		this.stopped = true;
 	}
@@ -114,6 +121,57 @@ export class FakeMediaElement {
 	}
 }
 
+export class FakeAudioNode {
+	readonly connections: { to: FakeAudioNode; output: number }[] = [];
+	disconnected = false;
+	channelCount = 2;
+	channelCountMode = "max";
+	channelInterpretation = "speakers";
+	readonly type: string;
+	readonly stream: FakeMediaStream | undefined;
+	constructor(type: string, stream?: FakeMediaStream) {
+		this.type = type;
+		this.stream = stream;
+	}
+	connect(to: FakeAudioNode, output = 0) {
+		this.connections.push({ to, output });
+		return to;
+	}
+	disconnect() {
+		this.disconnected = true;
+	}
+}
+
+/** Records the audio graph instead of processing audio */
+export class FakeAudioContext {
+	static instances: FakeAudioContext[] = [];
+	readonly nodes: FakeAudioNode[] = [];
+	state = "suspended";
+	constructor() {
+		FakeAudioContext.instances.push(this);
+	}
+	#node(type: string, stream?: FakeMediaStream) {
+		const node = new FakeAudioNode(type, stream);
+		this.nodes.push(node);
+		return node;
+	}
+	createMediaStreamSource(stream: FakeMediaStream) {
+		return this.#node("source", stream);
+	}
+	createMediaStreamDestination() {
+		return this.#node("destination", new FakeMediaStream([new FakeMediaStreamTrack(1)]));
+	}
+	createChannelSplitter() {
+		return this.#node("splitter");
+	}
+	async resume() {
+		this.state = "running";
+	}
+	async close() {
+		this.state = "closed";
+	}
+}
+
 /** Install the fakes as globals */
 export const installFakeWebRtc = () => {
 	Object.assign(globalThis, {
@@ -122,9 +180,9 @@ export const installFakeWebRtc = () => {
 	});
 };
 
-export const fakeMediaDevices = () =>
+export const fakeMediaDevices = ({ channelCount = 2 }: { channelCount?: number } = {}) =>
 	({
-		getUserMedia: async () => new FakeMediaStream(),
+		getUserMedia: async () => new FakeMediaStream([new FakeMediaStreamTrack(channelCount)]),
 		enumerateDevices: async () => [
 			{ kind: "audioinput", deviceId: "mic", label: "Mic" },
 			{ kind: "audiooutput", deviceId: "speaker", label: "Speaker" },

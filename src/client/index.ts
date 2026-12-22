@@ -4,6 +4,7 @@
  */
 export type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "../server/types.ts";
 export type { AudioProfile } from "./audio.ts";
+export type { ChannelMode, ChannelRouting, RouteChannelsOptions } from "./channel.ts";
 export type { MuttererOptions, MuttererSignaling } from "./mutterer.ts";
 export type { ConnectionState } from "./peer.ts";
 export type { OpusParameters } from "./sdp.ts";
@@ -17,6 +18,7 @@ export type {
 export type { TapperOptions, TapperSignaling } from "./tapper.ts";
 
 export { AUDIO_PROFILES, getAudioStream, listAudioInputDevices, withMaxBitrate } from "./audio.ts";
+export { CHANNEL_MODES, routeChannels } from "./channel.ts";
 export { MogomogoClientError } from "./error.ts";
 export { Mutterer } from "./mutterer.ts";
 export { DEFAULT_RTC_CONFIGURATION } from "./peer.ts";

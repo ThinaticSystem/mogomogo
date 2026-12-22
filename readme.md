@@ -81,10 +81,13 @@ const muttering = await MutteringSession.start({
 		stop: (request) => api("stop-muttering", request),
 	},
 	maxBitrate: 256_000,
+	channelMode: "stereo", // "stereo" | "mono" (L+R mixed down) | "left" | "right"
 });
 muttering.on("tappersCount", (count) => render(count));
 muttering.on("end", (reason) => render(reason)); // "stopped" | "sessionLost" | "connectionFailed"
 await muttering.switchInputDevice(deviceId);
+await muttering.setChannelMode("left"); // the tappers hear only L from now on
+muttering.inputChannelCount; // 1 for a mono microphone, which sends the same sound in every mode
 await muttering.stop();
 
 // Tap. Plays the stream and keeps alive.
@@ -99,6 +102,8 @@ const tapping = await TappingSession.start({
 tapping.volume = 0.5;
 tapping.on("playbackBlocked", (blocked) => showPlayButton(blocked)); // then `tapping.resume()` on a click
 ```
+
+`routeChannels(stream, mode)` is the channel picking on its own, for a stream you publish yourself.
 
 `Mutterer` / `Tapper` are the lower-level building blocks (a peer connection each, without keep-alive or playback).
 
