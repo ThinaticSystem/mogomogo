@@ -26,6 +26,10 @@
 			"types": "./dist/server/web-rtc-server-provider/provider/cf-realtime/index.d.ts",
 			"default": "./dist/server/web-rtc-server-provider/provider/cf-realtime/index.js"
 		},
+		"./redis": {
+			"types": "./dist/server/storage-provider/provider/redis/index.d.ts",
+			"default": "./dist/server/storage-provider/provider/redis/index.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"scripts": {
