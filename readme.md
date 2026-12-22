@@ -11,65 +11,96 @@ A library for one-to-many audio (and video) streaming over a WebRTC server (SFU)
 
 ## Usage
 
+Mogomogo is split into three layers, each replaceable:
+
+| Layer                         | Interface                                | Bundled                                      |
+| ----------------------------- | ---------------------------------------- | -------------------------------------------- |
+| WebRTC server (SFU)           | `WebRtcServerProvider`                   | `mogomogo/cf-realtime` (Cloudflare Realtime) |
+| Storage of sessions and rooms | `StorageProvider`                        | `MemoryStorageProvider`, `mogomogo/redis`    |
+| Browser ⇄ your backend        | `MutteringTransport`, `TappingTransport` | (your API)                                   |
+
+Your application only decides **who may do what** (authentication, blocking, ...)
+and forwards the requests. Mogomogo never stores who the users are.
+
 ### Server
 
 ```ts
-import { Mogomogo, MemoryStorageProvider } from "mogomogo";
+import { Mogomogo } from "mogomogo";
 import { CfRealtimeWebRtcServerProvider } from "mogomogo/cf-realtime";
+import { RedisStorageProvider } from "mogomogo/redis";
 
 const mogomogo = new Mogomogo({
 	// Any implementation of `WebRtcServerProvider` can be used instead
 	webRtcServerProvider: new CfRealtimeWebRtcServerProvider({ appId, apiToken }),
-	// Any implementation of `StorageProvider` (RDB, Redis, ...) can be used instead
-	storageProvider: new MemoryStorageProvider(),
+	// `MemoryStorageProvider` for a single process, or your own `StorageProvider`
+	storageProvider: new RedisStorageProvider({ redis: new Redis() /* ioredis */ }),
 	config: {
 		// Sessions without keep-alive for this period are regarded as gone
 		sessionTimeout: 60_000,
 	},
 });
+```
 
-// Expose these through your API with your own authentication
-await mogomogo.startMuttering({ fromBrowser });
-await mogomogo.keepMutteringAlive({ mogomogoSessionId }); // => { tappersCount }
-await mogomogo.stopMuttering({ mogomogoSessionId });
+A **room** is identified by a key of your application (a user ID, a channel ID, ...).
+At most one mutterer mutters in a room at a time. Expose these through your API after authentication:
 
-await mogomogo.startTapping({ muttererMogomogoSessionId });
+```ts
+// The owner of the room
+const { session, toBrowser } = await mogomogo.openRoom({ roomKey, fromBrowser });
+await mogomogo.keepMutteringAlive({ mogomogoSessionId, roomKey }); // => { tappersCount }
+await mogomogo.stopMuttering({ mogomogoSessionId }); // => { closedRoomKey }
+await mogomogo.closeRoom({ roomKey }); // whoever is muttering
+
+// Anyone you allow. The tapper session is linked to nobody, and nobody is notified.
+const { session, toBrowser } = await mogomogo.joinRoom({ roomKey });
 await mogomogo.renegotiateTapperSession({ mogomogoSessionId, sessionDescription });
 await mogomogo.keepTappingAlive({ mogomogoSessionId }); // => { isMuttererActive, tappersCount }
 await mogomogo.stopTapping({ mogomogoSessionId });
 
-// Periodically
-await mogomogo.cleanUpOutdatedSessions();
+// Public state
+await mogomogo.getRoom({ roomKey }); // => { isOpen, tappersCount }
+await mogomogo.listOpenRooms({ limit: 100 }); // => roomKey[]
+
+// Periodically (only one process runs it when the storage supports `tryLock()`)
+const { closedRoomKeys } = await mogomogo.cleanUpOutdatedSessions();
 ```
+
+Without rooms, `startMuttering()` / `startTapping({ muttererMogomogoSessionId })` work on sessions directly.
 
 ### Browser
 
 ```ts
-import { AUDIO_PROFILES, Mutterer, Tapper, getAudioStream } from "mogomogo/client";
+import { MutteringSession, TappingSession } from "mogomogo/client";
 
-// Publish (the `music` profile turns off echo cancellation / noise suppression / AGC / DTX
-// and negotiates stereo Opus at a high bitrate)
-const stream = await getAudioStream({ profile: AUDIO_PROFILES.music });
-const mutterer = await Mutterer.start({
-	stream,
-	profile: AUDIO_PROFILES.music,
-	signaling: {
-		startMuttering: (request) => callYourBackend("start-muttering", request),
-		stopMuttering: (request) => callYourBackend("stop-muttering", request),
+// Mutter. Captures the input device with the `music` profile (no echo cancellation,
+// noise suppression, auto gain control or DTX; stereo Opus at a high bitrate) and keeps alive.
+const muttering = await MutteringSession.start({
+	transport: {
+		start: (request) => api("open-room", request), // => { mogomogoSessionId, sessionDescription }
+		keepAlive: (request) => api("keep-muttering-alive", request), // => { isActive, tappersCount }
+		stop: (request) => api("stop-muttering", request),
+	},
+	maxBitrate: 256_000,
+});
+muttering.on("tappersCount", (count) => render(count));
+muttering.on("end", (reason) => render(reason)); // "stopped" | "sessionLost" | "connectionFailed"
+await muttering.switchInputDevice(deviceId);
+await muttering.stop();
+
+// Tap. Plays the stream and keeps alive.
+const tapping = await TappingSession.start({
+	transport: {
+		start: () => api("join-room", { roomKey }), // => { mogomogoSessionId, tracks, ... }
+		renegotiate: (request) => api("renegotiate", request),
+		keepAlive: (request) => api("keep-tapping-alive", request), // => { isActive, tappersCount }
+		stop: (request) => api("stop-tapping", request),
 	},
 });
-
-// Listen
-const tapper = await Tapper.start({
-	opus: { stereo: true },
-	signaling: {
-		startTapping: () => callYourBackend("start-tapping", { muttererSessionId }),
-		renegotiate: (request) => callYourBackend("renegotiate-tapping", request),
-		stopTapping: (request) => callYourBackend("stop-tapping", request),
-	},
-});
-audioElement.srcObject = tapper.stream;
+tapping.volume = 0.5;
+tapping.on("playbackBlocked", (blocked) => showPlayButton(blocked)); // then `tapping.resume()` on a click
 ```
+
+`Mutterer` / `Tapper` are the lower-level building blocks (a peer connection each, without keep-alive or playback).
 
 ### Build
 
