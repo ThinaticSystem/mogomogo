@@ -1,4 +1,5 @@
 import type {
+	MogomogoSessionId,
 	MuttererSession,
 	Room,
 	RoomKey,
@@ -332,6 +333,8 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	 * Stop pulling and forget the tapper session
 	 * @param opts.sessionDescription The answer of the browser after removing the tracks.
 	 *                                Omit it when the browser has already closed the connection.
+	 * @returns Which mutterer the tapper was listening to (and its room, if any) and how many tappers it has now,
+	 *          e.g. to tell the mutterer at once instead of at its next keep-alive
 	 * @throws {@link MogomogoSessionNotFoundError}
 	 */
 	async stopTapping({
@@ -340,7 +343,11 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	}: {
 		mogomogoSessionId: string;
 		sessionDescription?: SessionDescriptionSdp | undefined;
-	}) {
+	}): Promise<{
+		muttererMogomogoSessionId: MogomogoSessionId;
+		roomKey: RoomKey | null;
+		tappersCount: number;
+	}> {
 		const tapperSession = await this.#storageProvider.loadTapperSession(mogomogoSessionId);
 		if (!tapperSession) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
@@ -354,6 +361,15 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		} finally {
 			await this.#storageProvider.deleteTapperSession(mogomogoSessionId);
 		}
+
+		const { muttererMogomogoSessionId } = tapperSession;
+		const muttererSession =
+			await this.#storageProvider.loadMuttererSession(muttererMogomogoSessionId);
+		return {
+			muttererMogomogoSessionId,
+			roomKey: muttererSession?.roomKey ?? null,
+			tappersCount: await this.countTappers({ muttererMogomogoSessionId }),
+		};
 	}
 
 	// #region Rooms

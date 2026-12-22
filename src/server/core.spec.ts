@@ -69,8 +69,30 @@ suite.concurrent("Mogomogo", () => {
 		expect(tapperA.toBrowser.requiresImmediateRenegotiation).toBe(true);
 		expect((await mogomogo.keepMutteringAlive({ mogomogoSessionId: id })).tappersCount).toBe(2);
 
-		await mogomogo.stopTapping({ mogomogoSessionId: tapperA.session.mogomogoSessionId });
+		expect(
+			await mogomogo.stopTapping({ mogomogoSessionId: tapperA.session.mogomogoSessionId }),
+		).toEqual({
+			muttererMogomogoSessionId: id,
+			roomKey: null,
+			tappersCount: 1,
+		});
 		expect(await mogomogo.countTappers({ muttererMogomogoSessionId: id })).toBe(1);
+	});
+
+	test("tells which room lost a tapper", async ({ expect }) => {
+		const { mogomogo } = setup();
+		await mogomogo.openRoom({
+			roomKey: "room-a",
+			fromBrowser: {
+				sessionDescription: { sdp: "offer-sdp" },
+				tracks: [{ trackName: "audio", mid: "0" }],
+			},
+		});
+		const tapper = await mogomogo.joinRoom({ roomKey: "room-a" });
+
+		expect(
+			(await mogomogo.stopTapping({ mogomogoSessionId: tapper.session.mogomogoSessionId })).roomKey,
+		).toBe("room-a");
 	});
 
 	test("does not count tappers which have timed out", async ({ expect }) => {
