@@ -66,6 +66,19 @@ export const AUDIO_PROFILES = {
 	},
 } as const satisfies Record<string, AudioProfile>;
 
+/** A copy of the profile with its bitrate (both RTP and Opus) replaced */
+export const withMaxBitrate = (profile: AudioProfile, maxBitrate: number): AudioProfile => ({
+	...profile,
+	opus: { ...profile.opus, maxAverageBitrate: maxBitrate },
+	maxBitrate,
+});
+
+/** Audio input devices. Their labels may be empty until the permission to use a microphone is granted. */
+export const listAudioInputDevices = async (
+	mediaDevices: MediaDevices = navigator.mediaDevices,
+): Promise<MediaDeviceInfo[]> =>
+	(await mediaDevices.enumerateDevices()).filter(({ kind }) => kind === "audioinput");
+
 /**
  * Get an audio stream from an input device with the given profile
  * @param opts.deviceId `MediaDeviceInfo.deviceId` of the input device

@@ -1,0 +1,185 @@
+import type { MutteringTransport, TappingTransport } from "./session.ts";
+
+import { beforeAll, suite, test, vi } from "vitest";
+
+import {
+	FakeMediaElement,
+	FakePeerConnection,
+	fakeMediaDevices,
+	installFakeWebRtc,
+} from "../util/test/fake-webrtc.ts";
+import { listAudioInputDevices } from "./audio.ts";
+import { MutteringSession, TappingSession } from "./session.ts";
+
+beforeAll(() => {
+	installFakeWebRtc();
+});
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const mutteringTransport = () => {
+	const state = { isActive: true, tappersCount: 0 };
+	const transport = {
+		start: vi.fn<MutteringTransport["start"]>(async ({ sessionDescription }) => ({
+			mogomogoSessionId: "mutterer-1",
+			sessionDescription: { type: "answer", sdp: sessionDescription.sdp },
+		})),
+		keepAlive: vi.fn<MutteringTransport["keepAlive"]>(async () =>
+			state.isActive ? { isActive: true, tappersCount: state.tappersCount } : { isActive: false },
+		),
+		stop: vi.fn<MutteringTransport["stop"]>(async () => {}),
+	} satisfies MutteringTransport;
+	return { transport, state };
+};
+
+const tappingTransport = () => {
+	const state = { isActive: true, tappersCount: 1 };
+	const transport = {
+		start: vi.fn<TappingTransport["start"]>(async () => ({
+			mogomogoSessionId: "tapper-1",
+			tracks: [{ mid: "0" }],
+			requiresImmediateRenegotiation: true,
+			sessionDescription: { type: "offer", sdp: "v=0\r\n" },
+		})),
+		renegotiate: vi.fn<TappingTransport["renegotiate"]>(async () => {}),
+		keepAlive: vi.fn<TappingTransport["keepAlive"]>(async () =>
+			state.isActive ? { isActive: true, tappersCount: state.tappersCount } : { isActive: false },
+		),
+		stop: vi.fn<TappingTransport["stop"]>(async () => {}),
+	} satisfies TappingTransport;
+	return { transport, state };
+};
+
+suite("MutteringSession", () => {
+	test("publishes the input device with the music profile and follows the tappers", async ({
+		expect,
+	}) => {
+		const { transport, state } = mutteringTransport();
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			maxBitrate: 128_000,
+			keepAliveInterval: 10,
+		});
+		const counts: number[] = [];
+		session.on("tappersCount", (count) => counts.push(count));
+
+		expect(session.mogomogoSessionId).toBe("mutterer-1");
+		expect(transport.start.mock.calls[0]![0].tracks).toEqual([
+			{ trackName: session.stream.getTracks()[0]!.id, mid: "0" },
+		]);
+		expect(session.stream.getTracks()[0]!.contentHint).toBe("music");
+		// The answer is munged for music
+		expect(
+			(session.peerConnection as unknown as FakePeerConnection).remoteDescription?.sdp,
+		).toContain("stereo=1;sprop-stereo=1;maxaveragebitrate=128000;usedtx=0");
+
+		state.tappersCount = 2;
+		await sleep(30);
+		expect(session.tappersCount).toBe(2);
+		expect(counts).toEqual([2]);
+
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		state.isActive = false;
+		expect(await ended).toBe("sessionLost");
+		expect((session.stream.getTracks()[0] as unknown as { stopped: boolean }).stopped).toBe(true);
+	});
+
+	test("stops", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const reasons: string[] = [];
+		session.on("end", (reason) => reasons.push(reason));
+
+		await session.stop();
+		await session.stop();
+
+		expect(transport.stop).toHaveBeenCalledOnce();
+		expect(transport.stop.mock.calls[0]![0].mogomogoSessionId).toBe("mutterer-1");
+		expect(reasons).toEqual(["stopped"]);
+		expect(session.ended).toBe(true);
+	});
+
+	test("ends when the connection fails", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		(session.peerConnection as unknown as FakePeerConnection).setConnectionState("failed");
+		expect(await ended).toBe("connectionFailed");
+	});
+
+	test("lists the input devices", async ({ expect }) => {
+		expect(await listAudioInputDevices(fakeMediaDevices())).toEqual([
+			{ kind: "audioinput", deviceId: "mic", label: "Mic" },
+		]);
+	});
+});
+
+suite("TappingSession", () => {
+	test("plays the stream of the mutterer and follows the tappers", async ({ expect }) => {
+		const { transport, state } = tappingTransport();
+		const element = new FakeMediaElement();
+		const session = await TappingSession.start({
+			transport,
+			volume: 0.5,
+			keepAliveInterval: 10,
+			createMediaElement: () => element as unknown as HTMLMediaElement,
+		});
+
+		expect(transport.renegotiate).toHaveBeenCalledWith({
+			mogomogoSessionId: "tapper-1",
+			sessionDescription: expect.objectContaining({ type: "answer" }),
+		});
+		// Our answer asks for stereo
+		expect(transport.renegotiate.mock.calls[0]![0].sessionDescription.sdp).toContain("stereo=1");
+		expect(element.srcObject).toBe(session.stream);
+		expect(element.paused).toBe(false);
+		expect(session.volume).toBe(0.5);
+		await sleep(5);
+		expect(session.tappersCount).toBe(1);
+
+		session.volume = 2;
+		expect(element.volume).toBe(1);
+
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		state.isActive = false;
+		expect(await ended).toBe("sessionLost");
+		expect(element.paused).toBe(true);
+		expect(element.srcObject).toBeNull();
+	});
+
+	test("waits for a user gesture when the autoplay is blocked", async ({ expect }) => {
+		const { transport } = tappingTransport();
+		const element = Object.assign(new FakeMediaElement(), { blockAutoplay: true });
+		const session = await TappingSession.start({
+			transport,
+			createMediaElement: () => element as unknown as HTMLMediaElement,
+		});
+		const changes: boolean[] = [];
+		session.on("playbackBlocked", (blocked) => changes.push(blocked));
+
+		expect(session.playbackBlocked).toBe(true);
+		element.blockAutoplay = false;
+		expect(await session.resume()).toBe(true);
+		expect(session.playbackBlocked).toBe(false);
+		expect(changes).toEqual([false]);
+		await session.stop();
+	});
+
+	test("does not leave a session behind when aborted while starting", async ({ expect }) => {
+		const { transport } = tappingTransport();
+		const controller = new AbortController();
+		transport.renegotiate.mockImplementationOnce(async () => controller.abort());
+
+		await expect(
+			TappingSession.start({
+				transport,
+				signal: controller.signal,
+				createMediaElement: () => new FakeMediaElement() as unknown as HTMLMediaElement,
+			}),
+		).rejects.toMatchObject({ name: "AbortError" });
+		expect(transport.stop).toHaveBeenCalledWith(
+			expect.objectContaining({ mogomogoSessionId: "tapper-1" }),
+		);
+	});
+});
