@@ -2,6 +2,8 @@ import type { ReadonlyRecursive } from "../../../../util/type.ts";
 import type {
 	MogomogoSessionId,
 	MuttererSession,
+	Room,
+	RoomKey,
 	StorageProvider,
 	TapperSession,
 } from "../../interface.ts";
@@ -9,6 +11,7 @@ import type {
 const cloneMutterer = (session: ReadonlyRecursive<MuttererSession>): MuttererSession => ({
 	webRtcServerSessionId: session.webRtcServerSessionId,
 	tracks: session.tracks.map(({ trackName, mid }) => ({ trackName, mid })),
+	roomKey: session.roomKey,
 	createdAt: new Date(session.createdAt.getTime()),
 	lastActiveAt: new Date(session.lastActiveAt.getTime()),
 });
@@ -20,6 +23,12 @@ const cloneTapper = (session: ReadonlyRecursive<TapperSession>): TapperSession =
 	lastActiveAt: new Date(session.lastActiveAt.getTime()),
 });
 
+const cloneRoom = (room: ReadonlyRecursive<Room>): Room => ({
+	muttererMogomogoSessionId: room.muttererMogomogoSessionId,
+	openedAt: new Date(room.openedAt.getTime()),
+	lastActiveAt: new Date(room.lastActiveAt.getTime()),
+});
+
 /**
  * {@link StorageProvider} keeping sessions in the process memory
  *
@@ -28,6 +37,7 @@ const cloneTapper = (session: ReadonlyRecursive<TapperSession>): TapperSession =
 export class MemoryStorageProvider implements StorageProvider {
 	readonly #mutterers = new Map<MogomogoSessionId, MuttererSession>();
 	readonly #tappers = new Map<MogomogoSessionId, TapperSession>();
+	readonly #rooms = new Map<RoomKey, Room>();
 
 	async saveMuttererSession(
 		mogomogoSessionId: MogomogoSessionId,
@@ -103,5 +113,38 @@ export class MemoryStorageProvider implements StorageProvider {
 		for (const [id, { lastActiveAt }] of this.#tappers) {
 			if (lastActiveAt.getTime() < olderThan.getTime()) this.#tappers.delete(id);
 		}
+	}
+
+	async saveRoom(roomKey: RoomKey, room: ReadonlyRecursive<Room>): Promise<void> {
+		this.#rooms.set(roomKey, cloneRoom(room));
+	}
+
+	async loadRoom(roomKey: RoomKey): Promise<null | Room> {
+		const room = this.#rooms.get(roomKey);
+		return room ? cloneRoom(room) : null;
+	}
+
+	async deleteRoom(roomKey: RoomKey): Promise<void> {
+		this.#rooms.delete(roomKey);
+	}
+
+	async listActiveRooms({
+		activeSince,
+		limit,
+	}: {
+		activeSince: Date;
+		limit: number;
+	}): Promise<RoomKey[]> {
+		return [...this.#rooms]
+			.filter(([, { lastActiveAt }]) => lastActiveAt.getTime() >= activeSince.getTime())
+			.sort(([, a], [, b]) => b.lastActiveAt.getTime() - a.lastActiveAt.getTime())
+			.slice(0, limit)
+			.map(([roomKey]) => roomKey);
+	}
+
+	async listOutdatedRooms(olderThan: Date): Promise<RoomKey[]> {
+		return [...this.#rooms]
+			.filter(([, { lastActiveAt }]) => lastActiveAt.getTime() < olderThan.getTime())
+			.map(([roomKey]) => roomKey);
 	}
 }

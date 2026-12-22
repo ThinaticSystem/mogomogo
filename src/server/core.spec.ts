@@ -3,7 +3,7 @@ import type { WebRtcServerProvider } from "./web-rtc-server-provider/interface.t
 import { suite, test } from "vitest";
 
 import { Mogomogo } from "./core.ts";
-import { MogomogoSessionNotFoundError } from "./error.ts";
+import { MogomogoRoomNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
 import { MemoryStorageProvider } from "./storage-provider/provider/memory/provider.ts";
 
 const createFakeWebRtcServerProvider = () => {
@@ -149,6 +149,92 @@ suite.concurrent("Mogomogo", () => {
 
 		await expect(mogomogo.stopMuttering({ mogomogoSessionId: id })).rejects.toBeInstanceOf(
 			MogomogoSessionNotFoundError,
+		);
+	});
+
+	test("opens a room and lets tappers join it by its key", async ({ expect }) => {
+		const { mogomogo } = setup();
+		const opened = await mogomogo.openRoom({
+			roomKey: "alice",
+			fromBrowser: {
+				sessionDescription: { sdp: "offer-sdp" },
+				tracks: [{ trackName: "a", mid: "0" }],
+			},
+		});
+		const muttererId = opened.session.mogomogoSessionId;
+
+		const tapper = await mogomogo.joinRoom({ roomKey: "alice" });
+		expect(tapper.toBrowser.requiresImmediateRenegotiation).toBe(true);
+		expect(await mogomogo.getRoom({ roomKey: "alice" })).toEqual({ isOpen: true, tappersCount: 1 });
+		expect(await mogomogo.listOpenRooms()).toEqual(["alice"]);
+		expect(
+			await mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, roomKey: "alice" }),
+		).toEqual({ tappersCount: 1 });
+
+		await expect(
+			mogomogo.keepMutteringAlive({ mogomogoSessionId: muttererId, roomKey: "bob" }),
+		).rejects.toBeInstanceOf(MogomogoSessionNotFoundError);
+		await expect(mogomogo.joinRoom({ roomKey: "bob" })).rejects.toBeInstanceOf(
+			MogomogoRoomNotFoundError,
+		);
+
+		expect(await mogomogo.stopMuttering({ mogomogoSessionId: muttererId })).toEqual({
+			closedRoomKey: "alice",
+		});
+		expect(await mogomogo.getRoom({ roomKey: "alice" })).toEqual({
+			isOpen: false,
+			tappersCount: 0,
+		});
+		expect(await mogomogo.listOpenRooms()).toEqual([]);
+	});
+
+	test("replaces the mutterer when the room is opened again", async ({ expect }) => {
+		const { mogomogo, closed } = setup();
+		const open = () =>
+			mogomogo.openRoom({
+				roomKey: "alice",
+				fromBrowser: {
+					sessionDescription: { sdp: "offer-sdp" },
+					tracks: [{ trackName: "a", mid: "0" }],
+				},
+			});
+		const first = (await open()).session.mogomogoSessionId;
+		const second = (await open()).session.mogomogoSessionId;
+
+		expect(closed).toContainEqual({
+			kind: "send",
+			sessionId: "webrtc-1",
+			mids: ["0"],
+			renegotiate: false,
+		});
+		await expect(mogomogo.keepMutteringAlive({ mogomogoSessionId: first })).rejects.toBeInstanceOf(
+			MogomogoSessionNotFoundError,
+		);
+		expect(await mogomogo.keepMutteringAlive({ mogomogoSessionId: second })).toEqual({
+			tappersCount: 0,
+		});
+
+		expect(await mogomogo.closeRoom({ roomKey: "alice" })).toEqual({ wasOpen: true });
+		expect(await mogomogo.closeRoom({ roomKey: "alice" })).toEqual({ wasOpen: false });
+	});
+
+	test("reports rooms closed by timeout on clean-up", async ({ expect }) => {
+		const { mogomogo, advance } = setup();
+		const fromBrowser = {
+			sessionDescription: { sdp: "offer-sdp" },
+			tracks: [{ trackName: "a", mid: "0" }],
+		};
+		await mogomogo.openRoom({ roomKey: "alice", fromBrowser });
+		advance(6_000);
+		const bob = await mogomogo.openRoom({ roomKey: "bob", fromBrowser });
+		advance(6_000);
+		await mogomogo.keepMutteringAlive({ mogomogoSessionId: bob.session.mogomogoSessionId });
+
+		expect(await mogomogo.listOpenRooms()).toEqual(["bob"]);
+		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedRoomKeys: ["alice"] });
+		expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({ closedRoomKeys: [] });
+		await expect(mogomogo.joinRoom({ roomKey: "alice" })).rejects.toBeInstanceOf(
+			MogomogoRoomNotFoundError,
 		);
 	});
 });

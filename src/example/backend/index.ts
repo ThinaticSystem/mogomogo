@@ -9,6 +9,7 @@ import { validator } from "hono/validator";
 
 import { runWithEnvironmentVariables } from "../../env/variables/context.ts";
 import { Mogomogo } from "../../server/core.ts";
+import { MemoryStorageProvider } from "../../server/storage-provider/provider/memory/provider.ts";
 import { CfRealtimeWebRtcServerProvider } from "../../server/web-rtc-server-provider/provider/cf-realtime/provider.ts";
 import { createDb } from "./db.ts";
 import { getEnvironmentVariables } from "./env-vars.ts";
@@ -24,6 +25,8 @@ await Promise.all([
 const api = await runWithEnvironmentVariables(async function* () {
 	const env = yield* getEnvironmentVariables();
 
+	// Rooms are not used in this example, so they are kept in memory
+	const rooms = new MemoryStorageProvider();
 	const mgmg = new Mogomogo({
 		webRtcServerProvider: new CfRealtimeWebRtcServerProvider({
 			apiToken: env.CLOUDFLARE_SFU_APP_API_TOKEN,
@@ -82,6 +85,11 @@ const api = await runWithEnvironmentVariables(async function* () {
 					({ lastActiveAt }) => lastActiveAt.getTime() < olderThan.getTime(),
 				);
 			},
+			saveRoom: (roomKey, room) => rooms.saveRoom(roomKey, room),
+			loadRoom: (roomKey) => rooms.loadRoom(roomKey),
+			deleteRoom: (roomKey) => rooms.deleteRoom(roomKey),
+			listActiveRooms: (opts) => rooms.listActiveRooms(opts),
+			listOutdatedRooms: (olderThan) => rooms.listOutdatedRooms(olderThan),
 		},
 		config: {
 			debugMode: true,

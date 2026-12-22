@@ -4,9 +4,13 @@ import type { PublishedTrack } from "../types.ts";
 // #region Schema
 export type MogomogoSessionId = string;
 export type WebRtcServerSessionId = string;
+/** Application-defined key of a room (e.g. the ID of the user who owns the room) */
+export type RoomKey = string;
 export interface MuttererSession {
 	webRtcServerSessionId: WebRtcServerSessionId;
 	tracks: PublishedTrack[];
+	/** The room this mutterer mutters in, if it was started by `Mogomogo#openRoom()` */
+	roomKey?: RoomKey | undefined;
 	createdAt: Date;
 	/** Updated by keep-alive. A session not updated for a while is regarded as gone. */
 	lastActiveAt: Date;
@@ -21,6 +25,16 @@ export interface TapperSession {
 	}[];
 	createdAt: Date;
 	/** Updated by keep-alive. A session not updated for a while is regarded as gone. */
+	lastActiveAt: Date;
+}
+/**
+ * A room: a place identified by an application-defined key where at most one mutterer mutters at a time
+ */
+export interface Room {
+	/** The mutterer session muttering in the room */
+	muttererMogomogoSessionId: MogomogoSessionId;
+	openedAt: Date;
+	/** Updated together with the mutterer session by keep-alive */
 	lastActiveAt: Date;
 }
 // #endregion
@@ -61,6 +75,25 @@ export interface StorageProvider {
 	): Promise<number>;
 	/** Delete tapper sessions whose {@link TapperSession.lastActiveAt} is older than {@link olderThan} */
 	deleteOutdatedTapperSessions(olderThan: Date): Promise<void>;
+
+	saveRoom(roomKey: RoomKey, room: ReadonlyRecursive<Room>): Promise<void>;
+	loadRoom(roomKey: RoomKey): Promise<null | Room>;
+	deleteRoom(roomKey: RoomKey): Promise<void>;
+	/**
+	 * Keys of rooms whose {@link Room.lastActiveAt} is not older than {@link opts.activeSince},
+	 * the most recently active first
+	 */
+	listActiveRooms(opts: { activeSince: Date; limit: number }): Promise<RoomKey[]>;
+	/** Keys of rooms whose {@link Room.lastActiveAt} is older than {@link olderThan} */
+	listOutdatedRooms(olderThan: Date): Promise<RoomKey[]>;
+
+	/**
+	 * Optional. Take a lock shared by every process using the same storage.
+	 * When implemented, periodic jobs such as `Mogomogo#cleanUpOutdatedSessions()` run in only one process at a time.
+	 * @param ttl Milliseconds after which the lock is released by itself
+	 * @returns Whether the lock was taken
+	 */
+	tryLock?(name: string, ttl: number): Promise<boolean>;
 }
 
 export class StorageProviderError extends Error {
