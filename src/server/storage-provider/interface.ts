@@ -1,6 +1,8 @@
 import type { ReadonlyRecursive } from "../../util/type.ts";
 import type { PublishedTrack } from "../types.ts";
 
+import { MogomogoError } from "../../error.ts";
+
 // #region Schema
 export type MogomogoSessionId = string;
 export type WebRtcServerSessionId = string;
@@ -96,9 +98,25 @@ export interface StorageProvider {
 	tryLock?(name: string, ttl: number): Promise<boolean>;
 }
 
-export class StorageProviderError extends Error {
-	constructor(message?: string, options?: ErrorOptions) {
+/** A method of {@link StorageProvider} */
+export type StorageOperation = Exclude<keyof StorageProvider, symbol>;
+
+/**
+ * The storage failed (e.g. Redis is down)
+ *
+ * Mogomogo wraps whatever a {@link StorageProvider} throws in this, with the original error as `cause`.
+ */
+export class StorageProviderError extends MogomogoError {
+	readonly code = "STORAGE_PROVIDER_ERROR";
+	/** The method of the storage provider which failed, when known */
+	readonly operation: StorageOperation | undefined;
+
+	constructor(
+		message?: string,
+		{ operation, ...options }: ErrorOptions & { operation?: StorageOperation | undefined } = {},
+	) {
 		super(message, options);
 		this.name = "StorageProviderError";
+		this.operation = operation;
 	}
 }

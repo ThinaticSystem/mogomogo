@@ -1,3 +1,5 @@
+import { MediaInputError } from "./error.ts";
+
 /**
  * Which channels of the input are sent
  *
@@ -38,6 +40,7 @@ export interface RouteChannelsOptions {
  *
  * `stereo`, and any mode for a mono input, return the input as is without audio processing.
  * The other modes go through Web Audio and return a new one-channel stream.
+ * @throws {@link MediaInputError} (`processingFailed`) When Web Audio fails
  */
 export const routeChannels = async (
 	input: MediaStream,
@@ -52,7 +55,27 @@ export const routeChannels = async (
 		return { stream: input, mode, inputChannelCount, close: async () => {} };
 	}
 
-	const context = createAudioContext();
+	let context: AudioContext;
+	try {
+		context = createAudioContext();
+	} catch (thrown) {
+		throw MediaInputError.from(thrown, "processingFailed");
+	}
+	try {
+		return await connect(context, input, track, mode, inputChannelCount);
+	} catch (thrown) {
+		await context.close().catch(() => {});
+		throw MediaInputError.from(thrown, "processingFailed");
+	}
+};
+
+const connect = async (
+	context: AudioContext,
+	input: MediaStream,
+	track: MediaStreamTrack,
+	mode: Exclude<ChannelMode, "stereo">,
+	inputChannelCount: number,
+): Promise<ChannelRouting> => {
 	const source = context.createMediaStreamSource(input);
 	const destination = context.createMediaStreamDestination();
 	destination.channelCount = 1;

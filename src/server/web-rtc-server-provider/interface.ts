@@ -1,5 +1,7 @@
 import type { SessionDescription, SessionDescriptionSdp } from "../types.ts";
 
+import { MogomogoError } from "../../error.ts";
+
 /**
  * Adapter to a WebRTC server (an SFU)
  *
@@ -70,9 +72,29 @@ export interface WebRtcServerProvider {
 	}) => Promise<void>;
 }
 
-export class WebRtcServerProviderError extends Error {
-	constructor(message?: string, options?: ErrorOptions) {
+/** A method of {@link WebRtcServerProvider} */
+export type WebRtcServerOperation = Exclude<keyof WebRtcServerProvider, symbol>;
+
+/**
+ * The WebRTC server (e.g. Cloudflare Realtime) failed: unreachable, an error response, a wrong credential, a quota, ...
+ *
+ * Mogomogo wraps whatever a {@link WebRtcServerProvider} throws in this, with the original error as `cause`.
+ * Providers may throw a subclass with more details (e.g. `CfRealtimeWebRtcServerProviderError`).
+ */
+export class WebRtcServerProviderError extends MogomogoError {
+	readonly code = "WEB_RTC_SERVER_PROVIDER_ERROR";
+	/** The method of the provider which failed, when known */
+	readonly operation: WebRtcServerOperation | undefined;
+
+	constructor(
+		message?: string,
+		{
+			operation,
+			...options
+		}: ErrorOptions & { operation?: WebRtcServerOperation | undefined } = {},
+	) {
 		super(message, options);
 		this.name = "WebRtcServerProviderError";
+		this.operation = operation;
 	}
 }

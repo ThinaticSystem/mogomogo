@@ -2,6 +2,7 @@ import type { MutteringTransport, TappingTransport } from "./session.ts";
 
 import { beforeAll, suite, test, vi } from "vitest";
 
+import { MogomogoError } from "../error.ts";
 import {
 	FakeAudioContext,
 	FakeMediaElement,
@@ -9,7 +10,10 @@ import {
 	fakeMediaDevices,
 	installFakeWebRtc,
 } from "../util/test/fake-webrtc.ts";
-import { isAudioInputPermitted, listAudioInputDevices } from "./audio.ts";
+import { FakeMediaStream, FakeMediaStreamTrack } from "../util/test/fake-webrtc.ts";
+import { getAudioStream, isAudioInputPermitted, listAudioInputDevices } from "./audio.ts";
+import { AUDIO_PROFILES } from "./audio.ts";
+import { MediaInputError, TransportError, WebRtcError } from "./error.ts";
 import { MutteringSession, TappingSession } from "./session.ts";
 
 beforeAll(() => {
@@ -327,5 +331,218 @@ suite("TappingSession", () => {
 		expect(transport.stop).toHaveBeenCalledWith(
 			expect.objectContaining({ mogomogoSessionId: "tapper-1" }),
 		);
+	});
+});
+
+suite("failures", () => {
+	const mediaElement = () => new FakeMediaElement() as unknown as HTMLMediaElement;
+
+	test("ends when the backend cannot be reached for a while, telling it on the way", async ({
+		expect,
+	}) => {
+		vi.useFakeTimers();
+		try {
+			const { transport } = mutteringTransport();
+			const session = await MutteringSession.start({
+				transport,
+				mediaDevices: fakeMediaDevices(),
+				keepAliveInterval: 10_000,
+				backendUnreachableTimeout: 30_000,
+			});
+			await vi.advanceTimersByTimeAsync(0);
+			const reachable: boolean[] = [];
+			const ended: unknown[][] = [];
+			session.on("backendReachable", (value) => reachable.push(value));
+			session.on("end", (...args) => ended.push(args));
+			const offline = new TypeError("Failed to fetch");
+			transport.keepAlive.mockRejectedValue(offline);
+			transport.stop.mockRejectedValue(offline);
+
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(reachable).toEqual([false]);
+			expect(session.backendReachable).toBe(false);
+
+			// Back for a moment
+			transport.keepAlive.mockResolvedValueOnce({ isActive: true, tappersCount: 0 });
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(reachable).toEqual([false, true]);
+
+			// Counted from the last answer
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(ended).toEqual([]);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(ended).toHaveLength(1);
+			const [reason, error] = ended[0]!;
+			expect(reason).toBe("backendUnreachable");
+			expect(error).toBeInstanceOf(TransportError);
+			expect(error).toMatchObject({ operation: "keepAlive", cause: offline });
+			// Released in the browser although the backend could not be told
+			expect((session.peerConnection as unknown as FakePeerConnection).connectionState).toBe(
+				"closed",
+			);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("ends as replaced when the backend says so", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		transport.keepAlive.mockResolvedValueOnce({ isActive: false, reason: "replaced" });
+		await session.refresh();
+		expect(await ended).toBe("replaced");
+	});
+
+	test("tells when the input device ends by itself, and follows the switched one", async ({
+		expect,
+	}) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices({ devices: ["mic", "usb"] }),
+			deviceId: "mic",
+		});
+		const ended: (string | undefined)[] = [];
+		session.on("inputEnded", (deviceId) => ended.push(deviceId));
+		const [first] = session.stream.getAudioTracks() as unknown as FakeMediaStreamTrack[];
+
+		first!.endByItself();
+		expect(ended).toEqual(["mic"]);
+
+		await session.switchInputDevice("usb");
+		first!.endByItself();
+		expect(ended).toEqual(["mic"]);
+		(session.stream.getAudioTracks()[0] as unknown as FakeMediaStreamTrack).endByItself();
+		expect(ended).toEqual(["mic", "usb"]);
+
+		// Stopping the session stops the track without `inputEnded`
+		await session.switchInputDevice("mic");
+		await session.stop();
+		expect(ended).toEqual(["mic", "usb"]);
+	});
+
+	test("releases everything in the browser even when the backend cannot be told", async ({
+		expect,
+	}) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const [track] = session.stream.getAudioTracks() as unknown as FakeMediaStreamTrack[];
+		const cause = new TypeError("Failed to fetch");
+		transport.stop.mockRejectedValueOnce(cause);
+		let ends = 0;
+		session.on("end", () => ends++);
+
+		const error = await session.stop().catch((error: unknown) => error);
+		expect(error).toBeInstanceOf(TransportError);
+		expect(error).toMatchObject({ operation: "stop", cause });
+		expect(track!.stopped).toBe(true);
+		expect((session.peerConnection as unknown as FakePeerConnection).connectionState).toBe(
+			"closed",
+		);
+		expect(ends).toBe(1);
+		expect(session.ended).toBe(true);
+	});
+
+	test("does not keep a device open when the session ends while switching to it", async ({
+		expect,
+	}) => {
+		const { transport } = mutteringTransport();
+		const devices = fakeMediaDevices({ devices: ["mic", "usb"] });
+		let release!: () => void;
+		const captured: FakeMediaStream[] = [];
+		const slow = {
+			...devices,
+			getUserMedia: async (constraints: MediaStreamConstraints) => {
+				const stream = (await devices.getUserMedia(constraints)) as unknown as FakeMediaStream;
+				captured.push(stream);
+				if (captured.length > 1) await new Promise<void>((resolve) => (release = resolve));
+				return stream as unknown as MediaStream;
+			},
+		} as unknown as MediaDevices;
+		const session = await MutteringSession.start({ transport, mediaDevices: slow });
+
+		const switching = session.switchInputDevice("usb").catch((error: unknown) => error);
+		await sleep(0);
+		await session.stop();
+		release();
+
+		expect(await switching).toMatchObject({ name: "AbortError" });
+		expect(captured[1]!.getTracks()[0]!.stopped).toBe(true);
+	});
+
+	test("removes the listeners when it ends", async ({ expect }) => {
+		const { transport, state } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const counts: number[] = [];
+		session.on("tappersCount", (count) => counts.push(count));
+		await session.stop();
+		state.tappersCount = 3;
+		await session.refresh();
+		expect(counts).toEqual([]);
+	});
+
+	test("tells why the input cannot be used", async ({ expect }) => {
+		const denied = {
+			getUserMedia: async () => {
+				throw Object.assign(new Error("Permission denied"), { name: "NotAllowedError" });
+			},
+			enumerateDevices: async () => [],
+		} as unknown as MediaDevices;
+		const error = await getAudioStream({
+			profile: AUDIO_PROFILES.music,
+			mediaDevices: denied,
+		}).catch((error: unknown) => error);
+		expect(error).toBeInstanceOf(MediaInputError);
+		expect(error).toBeInstanceOf(MogomogoError);
+		expect(error).toMatchObject({ code: "MEDIA_INPUT_ERROR", reason: "notAllowed" });
+
+		// Out of a secure context, `navigator.mediaDevices` is `undefined`
+		await expect(
+			listAudioInputDevices({ mediaDevices: undefined as unknown as MediaDevices }),
+		).rejects.toMatchObject({ reason: "notSupported" });
+	});
+
+	test("tells why the connection could not be made", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		FakePeerConnection.failures.neverConnect = true;
+		try {
+			const error = await MutteringSession.start({
+				transport,
+				mediaDevices: fakeMediaDevices(),
+				connectionTimeout: 10,
+			}).catch((error: unknown) => error);
+			expect(error).toBeInstanceOf(WebRtcError);
+			expect(error).toMatchObject({ code: "WEB_RTC_ERROR", reason: "connectionTimedOut" });
+			expect(transport.stop).toHaveBeenCalledOnce();
+		} finally {
+			FakePeerConnection.failures.neverConnect = false;
+		}
+
+		const tapping = tappingTransport();
+		FakePeerConnection.failures.dropTracks = true;
+		try {
+			await expect(
+				TappingSession.start({
+					transport: tapping.transport,
+					connectionTimeout: 10,
+					createMediaElement: mediaElement,
+				}),
+			).rejects.toMatchObject({ reason: "trackNotReceived" });
+			expect(tapping.transport.stop).toHaveBeenCalledOnce();
+		} finally {
+			FakePeerConnection.failures.dropTracks = false;
+		}
+	});
+
+	test("keeps the error of the transport in cause", async ({ expect }) => {
+		const { transport } = tappingTransport();
+		const cause = { code: "NOT_MOGOMOGOING" };
+		transport.start.mockRejectedValueOnce(cause);
+		const error = await TappingSession.start({ transport, createMediaElement: mediaElement }).catch(
+			(error: unknown) => error,
+		);
+		expect(error).toBeInstanceOf(TransportError);
+		expect(error).toMatchObject({ operation: "start", cause });
 	});
 });

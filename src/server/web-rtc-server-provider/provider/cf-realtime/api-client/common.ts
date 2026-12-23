@@ -1,3 +1,5 @@
+import { MogomogoError } from "../../../../../error.ts";
+
 export interface CommonOpts {
 	/**
 	 * @default globalThis.fetch
@@ -22,39 +24,49 @@ export const DEFAULT_BASE_URL = "https://rtc.live.cloudflare.com/v1";
 export const endpointUrl = (baseUrl: string, relativePath: string) =>
 	new URL(relativePath.replace(/^\/+/, ""), baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
 
-export class CfRealtimeApiError extends Error {
-	/**
-	 * @throws {@link CfRealtimeApiError} Always
-	 */
-	static #rethrowWithWrapping = (thrown: unknown): never => {
-		throw thrown instanceof CfRealtimeApiError
-			? thrown
-			: thrown instanceof Error
-				? new CfRealtimeApiError(thrown.message, { cause: thrown })
-				: new CfRealtimeApiError("Thrown unknown object", { cause: thrown });
-	};
+/**
+ * A request to the Cloudflare Realtime API failed: it could not be sent (network, DNS, ...),
+ * or the API responded with an error status ({@link status})
+ */
+export class CfRealtimeApiError extends MogomogoError {
+	readonly code = "CF_REALTIME_API_ERROR";
+	/** The HTTP status, if the API responded */
+	readonly status: number | undefined;
+	/** The body of the error response, if the API responded (may be truncated) */
+	readonly responseBody: string | undefined;
 
 	/**
-	 * @throws {@link CfRealtimeApiError} When the given {@link process} function throws any objetct
+	 * Run {@link process}, wrapping whatever it throws in {@link CfRealtimeApiError}
+	 * @throws {@link CfRealtimeApiError}
 	 */
-	static wrapThrown<R>(process: () => R): R;
-	static wrapThrown<R>(process: () => Promise<R>): Promise<R>;
-	static wrapThrown<R>(process: () => R | Promise<R>): R | Promise<R> {
+	static async wrapThrown<R>(process: () => Promise<R>): Promise<R> {
 		try {
-			const return_ = process();
-			return return_ instanceof Promise
-				? return_.catch(CfRealtimeApiError.#rethrowWithWrapping)
-				: return_;
+			return await process();
 		} catch (thrown) {
-			return CfRealtimeApiError.#rethrowWithWrapping(thrown);
+			if (thrown instanceof CfRealtimeApiError) throw thrown;
+			throw new CfRealtimeApiError(
+				`Request to Cloudflare Realtime failed: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
+				{ cause: thrown },
+			);
 		}
 	}
 
-	constructor(message?: string, options?: ErrorOptions) {
+	constructor(
+		message?: string,
+		{
+			status,
+			responseBody,
+			...options
+		}: ErrorOptions & { status?: number | undefined; responseBody?: string | undefined } = {},
+	) {
 		super(message, options);
-		this.name = "CfRealtimeError";
+		this.name = "CfRealtimeApiError";
+		this.status = status;
+		this.responseBody = responseBody;
 	}
 }
+
+const MAX_RESPONSE_BODY_LENGTH = 1_000;
 
 /**
  * Handle {@link Response}
@@ -62,12 +74,11 @@ export class CfRealtimeApiError extends Error {
  */
 export const handleResponse = async <TBody>(response: Response): Promise<TBody> => {
 	if (!response.ok) {
-		console.error("Fetched error response");
-		console.error("Status code:", response.status);
-		const body = await response.text();
-		console.error("Body:", body);
-
-		throw new CfRealtimeApiError(`Fetched error response: ${response.status}`);
+		const body = await response.text().catch(() => undefined);
+		throw new CfRealtimeApiError(`Cloudflare Realtime responded ${response.status}`, {
+			status: response.status,
+			responseBody: body?.slice(0, MAX_RESPONSE_BODY_LENGTH),
+		});
 	}
 
 	return response.json() as Promise<TBody>;

@@ -1,4 +1,4 @@
-import { MogomogoClientError } from "./error.ts";
+import { WebRtcError } from "./error.ts";
 
 export const DEFAULT_RTC_CONFIGURATION: RTCConfiguration = {
 	iceServers: [
@@ -10,10 +10,17 @@ export const DEFAULT_RTC_CONFIGURATION: RTCConfiguration = {
 };
 
 /**
+ * `new RTCPeerConnection()`
+ * @throws {@link WebRtcError} When the browser refuses the configuration (e.g. a malformed ICE server URL)
+ */
+export const createPeerConnection = (configuration: RTCConfiguration): Promise<RTCPeerConnection> =>
+	WebRtcError.negotiate("Creating the peer connection", () => new RTCPeerConnection(configuration));
+
+/**
  * Wait until the peer connection gets connected
  *
  * Set this up before `setRemoteDescription()` to avoid missing the state change.
- * @throws {@link MogomogoClientError} When the connection fails or times out
+ * @throws {@link WebRtcError} When the connection fails, gets closed or times out
  */
 export const waitForConnection = (
 	peerConnection: RTCPeerConnection,
@@ -31,20 +38,26 @@ export const waitForConnection = (
 					resolve();
 					break;
 				case "failed":
+					cleanUp();
+					reject(new WebRtcError("Peer connection failed", { reason: "connectionFailed" }));
+					break;
 				case "closed":
 					cleanUp();
-					reject(new MogomogoClientError(`Peer connection ${peerConnection.connectionState}`));
+					reject(new WebRtcError("Peer connection closed", { reason: "connectionClosed" }));
 					break;
 			}
 		};
 		const timer = setTimeout(() => {
 			cleanUp();
-			reject(new MogomogoClientError(`Peer connection timed out after ${timeout} ms`));
+			reject(
+				new WebRtcError(`Peer connection timed out after ${timeout} ms`, {
+					reason: "connectionTimedOut",
+				}),
+			);
 		}, timeout);
 		peerConnection.addEventListener("connectionstatechange", onChange);
 		onChange();
 	});
-
 /** Connection state of a mutterer or a tapper */
 export type ConnectionState = RTCPeerConnectionState;
 

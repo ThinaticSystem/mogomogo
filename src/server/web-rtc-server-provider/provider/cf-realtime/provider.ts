@@ -41,7 +41,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 	async createSession(): Promise<{
 		sessionId: string;
 	}> {
-		return CfRealtimeWebRtcServerProviderError.wrapThrown(async () => {
+		return CfRealtimeWebRtcServerProviderError.wrapThrown("createSession", async () => {
 			const result = await createSession(
 				{
 					path: {
@@ -120,7 +120,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 		requiresImmediateRenegotiation: boolean;
 		sessionDescription: SessionDescription;
 	}> {
-		return CfRealtimeWebRtcServerProviderError.wrapThrown(async () => {
+		return CfRealtimeWebRtcServerProviderError.wrapThrown("createTrack", async () => {
 			const result = await createTrack(
 				{
 					path: {
@@ -154,7 +154,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 				this.#opts,
 			);
 
-			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse(result);
+			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse("createTrack", result);
 
 			return {
 				sessionDescription: result.sessionDescription as SessionDescription,
@@ -168,7 +168,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 		sessionId: string;
 		sessionDescription: SessionDescriptionSdp;
 	}): Promise<void> {
-		return CfRealtimeWebRtcServerProviderError.wrapThrown(async () => {
+		return CfRealtimeWebRtcServerProviderError.wrapThrown("renegotiateSession", async () => {
 			const result = await renegotiateSession(
 				{
 					path: {
@@ -188,7 +188,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 				this.#opts,
 			);
 
-			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse(result);
+			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse("renegotiateSession", result);
 		});
 	}
 
@@ -200,7 +200,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 			mid: string;
 		}[];
 	}): Promise<void> {
-		return CfRealtimeWebRtcServerProviderError.wrapThrown(async () => {
+		return CfRealtimeWebRtcServerProviderError.wrapThrown("closeTrack", async () => {
 			const result = await closeTrack(
 				{
 					path: {
@@ -229,7 +229,7 @@ export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
 				this.#opts,
 			);
 
-			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse(result);
+			CfRealtimeWebRtcServerProviderError.throwIfErrorResponse("closeTrack", result);
 		});
 	}
 }

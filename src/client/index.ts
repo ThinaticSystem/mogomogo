@@ -7,8 +7,10 @@ export type { AudioProfile } from "./audio.ts";
 export type { ChannelMode, ChannelRouting, RouteChannelsOptions } from "./channel.ts";
 export type { MuttererOptions, MuttererSignaling } from "./mutterer.ts";
 export type { ConnectionState } from "./peer.ts";
+export type { MediaInputErrorReason, TransportOperation, WebRtcErrorReason } from "./error.ts";
 export type { OpusParameters } from "./sdp.ts";
 export type {
+	KeepAliveResult,
 	MutteringSessionEvents,
 	MutteringSessionOptions,
 	MutteringTransport,
@@ -27,7 +29,8 @@ export {
 	withMaxBitrate,
 } from "./audio.ts";
 export { CHANNEL_MODES, routeChannels } from "./channel.ts";
-export { MogomogoClientError } from "./error.ts";
+export { MogomogoError } from "../error.ts";
+export { MediaInputError, TransportError, WebRtcError } from "./error.ts";
 export { Mutterer } from "./mutterer.ts";
 export { DEFAULT_RTC_CONFIGURATION } from "./peer.ts";
 export { applyOpusParameters } from "./sdp.ts";

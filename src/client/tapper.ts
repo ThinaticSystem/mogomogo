@@ -2,8 +2,13 @@ import type { SessionDescription, SessionDescriptionSdp } from "../server/types.
 import type { ConnectionState } from "./peer.ts";
 import type { OpusParameters } from "./sdp.ts";
 
-import { MogomogoClientError } from "./error.ts";
-import { DEFAULT_RTC_CONFIGURATION, onConnectionStateChange, waitForConnection } from "./peer.ts";
+import { TransportError, WebRtcError } from "./error.ts";
+import {
+	createPeerConnection,
+	DEFAULT_RTC_CONFIGURATION,
+	onConnectionStateChange,
+	waitForConnection,
+} from "./peer.ts";
 import { applyOpusParameters } from "./sdp.ts";
 
 /**
@@ -67,7 +72,10 @@ export class Tapper {
 
 	/**
 	 * Start tapping
-	 * @throws {@link MogomogoClientError} When the connection cannot be established
+	 *
+	 * Nothing is left behind when it fails: the connection is closed.
+	 * @throws {@link WebRtcError} When the connection cannot be established
+	 * @throws {@link TransportError} When {@link TapperSignaling.startTapping} or `renegotiate` fails
 	 */
 	static async start({
 		signaling,
@@ -76,11 +84,13 @@ export class Tapper {
 		jitterBufferTarget,
 		connectionTimeout = 10_000,
 	}: TapperOptions): Promise<Tapper> {
-		const peerConnection = new RTCPeerConnection(rtcConfiguration);
+		const peerConnection = await createPeerConnection(rtcConfiguration);
 		try {
-			const started = await signaling.startTapping();
+			const started = await TransportError.call("start", () => signaling.startTapping());
 			if (!started.requiresImmediateRenegotiation)
-				throw new MogomogoClientError("The WebRTC server did not offer the tracks");
+				throw new WebRtcError("The WebRTC server did not offer the tracks", {
+					reason: "tracksNotOffered",
+				});
 
 			const tracks = Promise.all(
 				started.tracks.map(
@@ -88,7 +98,11 @@ export class Tapper {
 						new Promise<MediaStreamTrack>((resolve, reject) => {
 							const timer = setTimeout(() => {
 								peerConnection.removeEventListener("track", onTrack);
-								reject(new MogomogoClientError(`Track (mid: ${mid}) did not arrive`));
+								reject(
+									new WebRtcError(`Track (mid: ${mid}) did not arrive`, {
+										reason: "trackNotReceived",
+									}),
+								);
 							}, connectionTimeout);
 							const onTrack = ({ transceiver, track, receiver }: RTCTrackEvent) => {
 								if (transceiver.mid !== mid) return;
@@ -112,14 +126,20 @@ export class Tapper {
 			const connected = waitForConnection(peerConnection, { timeout: connectionTimeout });
 			connected.catch(() => {});
 
-			await peerConnection.setRemoteDescription(started.sessionDescription);
-			const answer = await peerConnection.createAnswer();
-			const sdp = opus ? applyOpusParameters(answer.sdp ?? "", opus) : (answer.sdp ?? "");
-			await peerConnection.setLocalDescription({ type: "answer", sdp });
-			await signaling.renegotiate({ sessionDescription: { type: "answer", sdp } });
+			const sdp = await WebRtcError.negotiate("Answering the offer", async () => {
+				await peerConnection.setRemoteDescription(started.sessionDescription);
+				const answer = await peerConnection.createAnswer();
+				const sdp = opus ? applyOpusParameters(answer.sdp ?? "", opus) : (answer.sdp ?? "");
+				await peerConnection.setLocalDescription({ type: "answer", sdp });
+				return sdp;
+			});
+			await TransportError.call("renegotiate", () =>
+				signaling.renegotiate({ sessionDescription: { type: "answer", sdp } }),
+			);
 
-			const stream = new MediaStream(await tracks);
+			// Connected first: a track missing after connecting tells more than a connection timing out
 			await connected;
+			const stream = new MediaStream(await tracks);
 
 			return new Tapper({ peerConnection, signaling, stream });
 		} catch (error) {
@@ -146,12 +166,17 @@ export class Tapper {
 		return onConnectionStateChange(this.#peerConnection, listener);
 	}
 
-	/** Stop tapping and close the connection */
+	/**
+	 * Stop tapping and close the connection
+	 *
+	 * The connection is closed at once, before this returns its promise.
+	 * @throws {@link TransportError} When {@link TapperSignaling.stopTapping} fails (the connection is closed anyway)
+	 */
 	async stop(): Promise<void> {
 		if (this.#stopped) return;
 		this.#stopped = true;
 
 		this.#peerConnection.close();
-		await this.#signaling.stopTapping({});
+		await TransportError.call("stop", () => this.#signaling.stopTapping({}));
 	}
 }

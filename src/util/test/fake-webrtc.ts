@@ -11,13 +11,14 @@ const SDP = [
 	"",
 ].join("\r\n");
 
-export class FakeMediaStreamTrack {
+export class FakeMediaStreamTrack extends EventTarget {
 	readonly id = crypto.randomUUID();
 	readonly kind = "audio";
 	contentHint = "";
 	stopped = false;
 	readonly channelCount: number;
 	constructor(channelCount = 2) {
+		super();
 		this.channelCount = channelCount;
 	}
 	getSettings() {
@@ -25,6 +26,11 @@ export class FakeMediaStreamTrack {
 	}
 	stop() {
 		this.stopped = true;
+	}
+	/** The device went away (unplugged, ...): `ended` is fired, unlike `stop()` */
+	endByItself() {
+		this.stopped = true;
+		this.dispatchEvent(new Event("ended"));
 	}
 }
 
@@ -43,6 +49,8 @@ export class FakeMediaStream {
 
 export class FakePeerConnection extends EventTarget {
 	static instances: FakePeerConnection[] = [];
+	/** Make the next connections misbehave */
+	static failures = { neverConnect: false, dropTracks: false };
 	connectionState: RTCPeerConnectionState = "new";
 	localDescription: RTCSessionDescriptionInit | null = null;
 	remoteDescription: RTCSessionDescriptionInit | null = null;
@@ -84,7 +92,7 @@ export class FakePeerConnection extends EventTarget {
 
 	async setRemoteDescription(description: RTCSessionDescriptionInit) {
 		this.remoteDescription = description;
-		if (description.type === "offer") {
+		if (description.type === "offer" && !FakePeerConnection.failures.dropTracks) {
 			// Tracks offered by the WebRTC server arrive
 			const track = new FakeMediaStreamTrack();
 			const event = Object.assign(new Event("track"), {
@@ -94,7 +102,8 @@ export class FakePeerConnection extends EventTarget {
 			});
 			queueMicrotask(() => this.dispatchEvent(event));
 		}
-		queueMicrotask(() => this.setConnectionState("connected"));
+		if (!FakePeerConnection.failures.neverConnect)
+			queueMicrotask(() => this.setConnectionState("connected"));
 	}
 
 	setConnectionState(state: RTCPeerConnectionState) {

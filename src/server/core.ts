@@ -1,3 +1,4 @@
+import type { MogomogoError } from "../error.ts";
 import type {
 	MogomogoSessionId,
 	MuttererSession,
@@ -6,10 +7,44 @@ import type {
 	StorageProvider,
 	TapperSession,
 } from "./storage-provider/interface.ts";
+import type { StorageOperation } from "./storage-provider/interface.ts";
 import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "./types.ts";
-import type { WebRtcServerProvider } from "./web-rtc-server-provider/interface.ts";
+import type {
+	WebRtcServerOperation,
+	WebRtcServerProvider,
+} from "./web-rtc-server-provider/interface.ts";
 
+import { messageOf, wrapAsyncMethods } from "../util/wrap.ts";
 import { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
+import { StorageProviderError } from "./storage-provider/interface.ts";
+import { WebRtcServerProviderError } from "./web-rtc-server-provider/interface.ts";
+
+const WEB_RTC_SERVER_OPERATIONS = [
+	"createSession",
+	"createTrack",
+	"renegotiateSession",
+	"closeTrack",
+] as const satisfies readonly WebRtcServerOperation[];
+
+const STORAGE_OPERATIONS = [
+	"saveMuttererSession",
+	"loadMuttererSession",
+	"touchMuttererSession",
+	"deleteMuttererSession",
+	"deleteOutdatedMuttererSessions",
+	"saveTapperSession",
+	"loadTapperSession",
+	"touchTapperSession",
+	"deleteTapperSession",
+	"countTapperSessions",
+	"deleteOutdatedTapperSessions",
+	"saveMogomogo",
+	"loadMogomogo",
+	"deleteMogomogo",
+	"listActiveMogomogos",
+	"listOutdatedMogomogos",
+	"tryLock",
+] as const satisfies readonly StorageOperation[];
 
 export interface MogomogoConfig {
 	debugMode?: boolean;
@@ -23,6 +58,12 @@ export interface MogomogoConfig {
 	 * @default () => new Date()
 	 */
 	now?: () => Date;
+	/**
+	 * Called with an error which Mogomogo got over by itself, e.g. the WebRTC server failed to close tracks
+	 * after the session had already been forgotten. Log it.
+	 * @default () => {}
+	 */
+	reportError?: (error: MogomogoError) => void;
 }
 
 /**
@@ -37,6 +78,11 @@ export interface MogomogoConfig {
  *
  * Mogomogo deliberately knows nothing about users:
  * a tapper session is not linked to anyone, so the mutterer can only know how many tappers there are.
+ *
+ * Besides the errors written on each method, every method may throw
+ * {@link WebRtcServerProviderError} (the WebRTC server failed) and {@link StorageProviderError} (the storage failed),
+ * both of which tell the failed method of the adapter in `operation` and keep the original error in `cause`.
+ * When a method fails halfway, it undoes what it has done as far as it can, so that the caller can simply try again.
  */
 export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	readonly #webRtcServerProvider: WebRtcServerProvider;
@@ -47,6 +93,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		debugMode: false,
 		sessionTimeout: 60_000,
 		now: () => new Date(),
+		reportError: () => {},
 	} as const satisfies Required<MogomogoConfig>;
 
 	constructor({
@@ -58,8 +105,29 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		storageProvider: StorageProvider;
 		config?: TConfig;
 	}) {
-		this.#webRtcServerProvider = webRtcServerProvider;
-		this.#storageProvider = storageProvider;
+		// Whatever the adapters throw becomes an error of Mogomogo telling which method failed
+		this.#webRtcServerProvider = wrapAsyncMethods(
+			webRtcServerProvider,
+			WEB_RTC_SERVER_OPERATIONS,
+			(operation, thrown) =>
+				thrown instanceof WebRtcServerProviderError
+					? thrown
+					: new WebRtcServerProviderError(
+							`WebRTC server failed in ${operation}: ${messageOf(thrown)}`,
+							{ operation, cause: thrown },
+						),
+		);
+		this.#storageProvider = wrapAsyncMethods(
+			storageProvider,
+			STORAGE_OPERATIONS,
+			(operation, thrown) =>
+				thrown instanceof StorageProviderError
+					? thrown
+					: new StorageProviderError(`Storage failed in ${operation}: ${messageOf(thrown)}`, {
+							operation,
+							cause: thrown,
+						}),
+		);
 		this.#config = {
 			...Mogomogo.#MOGOMOGO_DEFAULT_CONFIG,
 			...config,
@@ -90,6 +158,27 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		if (!session || !this.#isActive(session))
 			throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 		return session;
+	}
+
+	/** Whether another mutterer session is muttering in the mogomogo now */
+	async #isTakenOver(mogomogoKey: MogomogoKey, mogomogoSessionId: string): Promise<boolean> {
+		const record = await this.#loadActiveMogomogo(mogomogoKey);
+		return record !== null && record.muttererMogomogoSessionId !== mogomogoSessionId;
+	}
+
+	/**
+	 * Close tracks on the WebRTC server without renegotiation, when the session is being given up.
+	 * The WebRTC server discards a session without traffic by itself, so a failure here is only reported.
+	 */
+	async #closeTracksQuietly(
+		opts: Parameters<WebRtcServerProvider["closeTrack"]>[0],
+	): Promise<void> {
+		try {
+			await this.#webRtcServerProvider.closeTrack(opts);
+		} catch (error) {
+			if (!(error instanceof WebRtcServerProviderError)) throw error;
+			this.#config.reportError(error);
+		}
 	}
 
 	async #loadActiveTapperSession(mogomogoSessionId: string): Promise<TapperSession> {
@@ -141,13 +230,23 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		});
 
 		const now = this.#config.now();
-		await this.#storageProvider.saveMuttererSession(session.mogomogoSessionId, {
-			webRtcServerSessionId: session.webRtcServerSessionId,
-			tracks: fromBrowser.tracks,
-			mogomogoKey,
-			createdAt: now,
-			lastActiveAt: now,
-		});
+		try {
+			await this.#storageProvider.saveMuttererSession(session.mogomogoSessionId, {
+				webRtcServerSessionId: session.webRtcServerSessionId,
+				tracks: fromBrowser.tracks,
+				mogomogoKey,
+				createdAt: now,
+				lastActiveAt: now,
+			});
+		} catch (error) {
+			// Nobody can stop the tracks without the session stored
+			await this.#closeTracksQuietly({
+				kind: "send",
+				sessionId: session.webRtcServerSessionId,
+				tracks: fromBrowser.tracks,
+			});
+			throw error;
+		}
 
 		return {
 			session: {
@@ -179,13 +278,23 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		});
 
 		const now = this.#config.now();
-		await this.#storageProvider.saveTapperSession(tapperSession.mogomogoSessionId, {
-			webRtcServerSessionId: tapperSession.webRtcServerSessionId,
-			muttererMogomogoSessionId,
-			tracks: track.tracks.map(({ mid }) => ({ mid })),
-			createdAt: now,
-			lastActiveAt: now,
-		});
+		const tracks = track.tracks.map(({ mid }) => ({ mid }));
+		try {
+			await this.#storageProvider.saveTapperSession(tapperSession.mogomogoSessionId, {
+				webRtcServerSessionId: tapperSession.webRtcServerSessionId,
+				muttererMogomogoSessionId,
+				tracks,
+				createdAt: now,
+				lastActiveAt: now,
+			});
+		} catch (error) {
+			await this.#closeTracksQuietly({
+				kind: "receive",
+				sessionId: tapperSession.webRtcServerSessionId,
+				tracks,
+			});
+			throw error;
+		}
 
 		return {
 			session: {
@@ -223,7 +332,9 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	 *                     (useful to check that the session belongs to the requesting user)
 	 * @returns The number of active tappers
 	 * @throws {@link MogomogoSessionNotFoundError} When the session has already timed out or stopped,
-	 *                                              or is not muttering in {@link opts.mogomogoKey}
+	 *                                              or is not muttering in {@link opts.mogomogoKey}.
+	 *                                              Its `reason` is `replaced` when another mutterer has taken over
+	 *                                              the mogomogo (known only when {@link opts.mogomogoKey} is given).
 	 */
 	async keepMutteringAlive({
 		mogomogoSessionId,
@@ -232,7 +343,21 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		mogomogoSessionId: string;
 		mogomogoKey?: MogomogoKey | undefined;
 	}) {
-		const session = await this.#loadActiveMuttererSession(mogomogoSessionId);
+		let session: MuttererSession;
+		try {
+			session = await this.#loadActiveMuttererSession(mogomogoSessionId);
+		} catch (error) {
+			if (
+				error instanceof MogomogoSessionNotFoundError &&
+				mogomogoKey !== undefined &&
+				(await this.#isTakenOver(mogomogoKey, mogomogoSessionId))
+			)
+				throw new MogomogoSessionNotFoundError(mogomogoSessionId, {
+					reason: "replaced",
+					cause: error,
+				});
+			throw error;
+		}
 		if (mogomogoKey !== undefined && session.mogomogoKey !== mogomogoKey)
 			throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
@@ -242,7 +367,9 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			const record = await this.#storageProvider.loadMogomogo(session.mogomogoKey);
 			// The mogomogo has been taken over by another mutterer
 			if (record?.muttererMogomogoSessionId !== mogomogoSessionId)
-				throw new MogomogoSessionNotFoundError(mogomogoSessionId);
+				throw new MogomogoSessionNotFoundError(mogomogoSessionId, {
+					reason: record ? "replaced" : "notFound",
+				});
 			await this.#storageProvider.saveMogomogo(session.mogomogoKey, {
 				...record,
 				lastActiveAt: now,
@@ -297,6 +424,8 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 	 * Stop publishing and forget the mutterer session
 	 *
 	 * Tappers notice it through {@link keepTappingAlive}.
+	 * When the WebRTC server fails to close the tracks, it is passed to `reportError` instead of being thrown:
+	 * the session has been forgotten anyway, and the WebRTC server discards the tracks without traffic by itself.
 	 * @param opts.sessionDescription The offer of the browser after removing the tracks.
 	 *                                Omit it when the browser has already closed the connection.
 	 * @throws {@link MogomogoSessionNotFoundError}
@@ -314,16 +443,14 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		const muttererSession = await this.#storageProvider.loadMuttererSession(mogomogoSessionId);
 		if (!muttererSession) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
-		try {
-			await this.#webRtcServerProvider.closeTrack({
-				kind: "send",
-				sessionId: muttererSession.webRtcServerSessionId,
-				sessionDescription,
-				tracks: muttererSession.tracks,
-			});
-		} finally {
-			await this.#storageProvider.deleteMuttererSession(mogomogoSessionId);
-		}
+		// Forget the session first: once forgotten, nobody taps it even if closing the tracks fails
+		await this.#storageProvider.deleteMuttererSession(mogomogoSessionId);
+		await this.#closeTracksQuietly({
+			kind: "send",
+			sessionId: muttererSession.webRtcServerSessionId,
+			sessionDescription,
+			tracks: muttererSession.tracks,
+		});
 
 		if (muttererSession.mogomogoKey === undefined) return { closedMogomogoKey: null };
 		const record = await this.#storageProvider.loadMogomogo(muttererSession.mogomogoKey);
@@ -334,6 +461,8 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 
 	/**
 	 * Stop pulling and forget the tapper session
+	 *
+	 * As with {@link stopMuttering}, a failure of the WebRTC server to close the tracks goes to `reportError`.
 	 * @param opts.sessionDescription The answer of the browser after removing the tracks.
 	 *                                Omit it when the browser has already closed the connection.
 	 * @returns Which mutterer the tapper was listening to (and its mogomogo, if any) and how many tappers it has now,
@@ -354,16 +483,13 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		const tapperSession = await this.#storageProvider.loadTapperSession(mogomogoSessionId);
 		if (!tapperSession) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
-		try {
-			await this.#webRtcServerProvider.closeTrack({
-				kind: "receive",
-				sessionId: tapperSession.webRtcServerSessionId,
-				sessionDescription,
-				tracks: tapperSession.tracks,
-			});
-		} finally {
-			await this.#storageProvider.deleteTapperSession(mogomogoSessionId);
-		}
+		await this.#storageProvider.deleteTapperSession(mogomogoSessionId);
+		await this.#closeTracksQuietly({
+			kind: "receive",
+			sessionId: tapperSession.webRtcServerSessionId,
+			sessionDescription,
+			tracks: tapperSession.tracks,
+		});
 
 		const { muttererMogomogoSessionId } = tapperSession;
 		const muttererSession =

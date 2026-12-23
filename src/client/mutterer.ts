@@ -2,8 +2,13 @@ import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "
 import type { AudioProfile } from "./audio.ts";
 import type { ConnectionState } from "./peer.ts";
 
-import { MogomogoClientError } from "./error.ts";
-import { DEFAULT_RTC_CONFIGURATION, onConnectionStateChange, waitForConnection } from "./peer.ts";
+import { TransportError, WebRtcError } from "./error.ts";
+import {
+	createPeerConnection,
+	DEFAULT_RTC_CONFIGURATION,
+	onConnectionStateChange,
+	waitForConnection,
+} from "./peer.ts";
 import { applyOpusParameters } from "./sdp.ts";
 
 /**
@@ -65,7 +70,10 @@ export class Mutterer {
 
 	/**
 	 * Start muttering
-	 * @throws {@link MogomogoClientError} When the connection cannot be established
+	 *
+	 * Nothing is left behind when it fails: the connection is closed (the tracks of {@link MuttererOptions.stream} are not stopped).
+	 * @throws {@link WebRtcError} When the connection cannot be established
+	 * @throws {@link TransportError} When {@link MuttererSignaling.startMuttering} fails
 	 */
 	static async start({
 		stream,
@@ -74,39 +82,47 @@ export class Mutterer {
 		rtcConfiguration = DEFAULT_RTC_CONFIGURATION,
 		connectionTimeout = 10_000,
 	}: MuttererOptions): Promise<Mutterer> {
-		const peerConnection = new RTCPeerConnection(rtcConfiguration);
+		const peerConnection = await createPeerConnection(rtcConfiguration);
 		try {
-			const transceivers = stream
-				.getTracks()
-				.map((track) =>
-					peerConnection.addTransceiver(track, { direction: "sendonly", streams: [stream] }),
-				);
-
-			const offer = await peerConnection.createOffer();
-			await peerConnection.setLocalDescription(offer);
-			const localDescription = peerConnection.localDescription;
-			if (!localDescription) throw new MogomogoClientError("No local description");
-
-			const { sessionDescription } = await signaling.startMuttering({
-				sessionDescription: {
-					type: "offer",
-					sdp: localDescription.sdp,
+			const { transceivers, localDescription } = await WebRtcError.negotiate(
+				"Creating the offer",
+				async () => {
+					const transceivers = stream
+						.getTracks()
+						.map((track) =>
+							peerConnection.addTransceiver(track, { direction: "sendonly", streams: [stream] }),
+						);
+					await peerConnection.setLocalDescription(await peerConnection.createOffer());
+					const localDescription = peerConnection.localDescription;
+					if (!localDescription)
+						throw new WebRtcError("No local description", { reason: "negotiationFailed" });
+					return { transceivers, localDescription };
 				},
-				tracks: transceivers.map(({ mid, sender }) => {
-					if (mid === null || !sender.track)
-						throw new MogomogoClientError("Transceiver is not negotiated");
-					return { trackName: sender.track.id, mid };
-				}),
+			);
+			const tracks = transceivers.map(({ mid, sender }) => {
+				if (mid === null || !sender.track)
+					throw new WebRtcError("Transceiver is not negotiated", { reason: "negotiationFailed" });
+				return { trackName: sender.track.id, mid };
 			});
+
+			const { sessionDescription } = await TransportError.call("start", () =>
+				signaling.startMuttering({
+					sessionDescription: { type: "offer", sdp: localDescription.sdp },
+					tracks,
+				}),
+			);
 
 			const connected = waitForConnection(peerConnection, { timeout: connectionTimeout });
-			await peerConnection.setRemoteDescription({
-				type: sessionDescription.type,
-				// The answer tells our encoder how to encode (stereo, bitrate, DTX, ...)
-				sdp: profile
-					? applyOpusParameters(sessionDescription.sdp, profile.opus)
-					: sessionDescription.sdp,
-			});
+			connected.catch(() => {});
+			await WebRtcError.negotiate("Setting the answer", () =>
+				peerConnection.setRemoteDescription({
+					type: sessionDescription.type,
+					// The answer tells our encoder how to encode (stereo, bitrate, DTX, ...)
+					sdp: profile
+						? applyOpusParameters(sessionDescription.sdp, profile.opus)
+						: sessionDescription.sdp,
+				}),
+			);
 			await connected;
 
 			const mutterer = new Mutterer({
@@ -116,7 +132,9 @@ export class Mutterer {
 				profile,
 				stream,
 			});
-			await mutterer.#applyEncodingParameters();
+			await WebRtcError.negotiate("Setting the encoding parameters", () =>
+				mutterer.#applyEncodingParameters(),
+			);
 			return mutterer;
 		} catch (error) {
 			peerConnection.close();
@@ -181,7 +199,11 @@ export class Mutterer {
 
 	/**
 	 * Stop muttering and close the connection
+	 *
+	 * The connection is closed (and the tracks are stopped) at once, before this returns its promise,
+	 * so that nothing keeps capturing or sending while the backend is being told.
 	 * @param opts.stopTracks Whether to stop the tracks of the stream as well
+	 * @throws {@link TransportError} When {@link MuttererSignaling.stopMuttering} fails (the connection is closed anyway)
 	 */
 	async stop({ stopTracks = true }: { stopTracks?: boolean } = {}): Promise<void> {
 		if (this.#stopped) return;
@@ -189,6 +211,6 @@ export class Mutterer {
 
 		this.#peerConnection.close();
 		if (stopTracks) for (const track of this.#stream.getTracks()) track.stop();
-		await this.#signaling.stopMuttering({});
+		await TransportError.call("stop", () => this.#signaling.stopMuttering({}));
 	}
 }

@@ -1,3 +1,4 @@
+import type { MogomogoError } from "../error.ts";
 import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "../server/types.ts";
 import type { AudioProfile } from "./audio.ts";
 import type { ChannelMode, ChannelRouting } from "./channel.ts";
@@ -11,6 +12,7 @@ import {
 } from "./audio.ts";
 import { routeChannels } from "./channel.ts";
 import { Emitter } from "./emitter.ts";
+import { TransportError, WebRtcError } from "./error.ts";
 import { Mutterer } from "./mutterer.ts";
 import { DEFAULT_RTC_CONFIGURATION } from "./peer.ts";
 import { Tapper } from "./tapper.ts";
@@ -34,12 +36,11 @@ export interface MutteringTransport {
 	/**
 	 * `Mogomogo#keepMutteringAlive()`
 	 *
-	 * Resolve `{ isActive: false }` when the backend says the session is gone
-	 * (`MogomogoSessionNotFoundError`). Reject on other errors such as network errors: they are retried.
+	 * Resolve `{ isActive: false }` when the backend says the session is gone (`MogomogoSessionNotFoundError`),
+	 * with `reason: "replaced"` when its `reason` is `replaced`.
+	 * Reject on other errors such as network errors: they are retried.
 	 */
-	keepAlive(request: {
-		mogomogoSessionId: string;
-	}): Promise<{ isActive: true; tappersCount: number } | { isActive: false }>;
+	keepAlive(request: { mogomogoSessionId: string }): Promise<KeepAliveResult>;
 	/** `Mogomogo#stopMuttering()` */
 	stop(request: {
 		mogomogoSessionId: string;
@@ -75,9 +76,7 @@ export interface TappingTransport {
 	 * or the mutterer is no longer active (`isMuttererActive: false`).
 	 * Reject on other errors such as network errors: they are retried.
 	 */
-	keepAlive(request: {
-		mogomogoSessionId: string;
-	}): Promise<{ isActive: true; tappersCount: number } | { isActive: false }>;
+	keepAlive(request: { mogomogoSessionId: string }): Promise<KeepAliveResult>;
 	/** `Mogomogo#stopTapping()` */
 	stop(request: {
 		mogomogoSessionId: string;
@@ -89,16 +88,42 @@ export interface TappingTransport {
  * Why a session ended
  *
  * - `stopped`: `stop()` was called
- * - `sessionLost`: the backend says the session is gone (timed out, replaced, the mutterer stopped, ...)
+ * - `sessionLost`: the backend says the session is gone (timed out, stopped elsewhere, the mutterer stopped, ...)
+ * - `replaced`: the backend says another session has taken over (e.g. the user started muttering again in another tab)
+ * - `backendUnreachable`: keep-alives kept failing for `backendUnreachableTimeout` (e.g. the network is down),
+ *   after which the backend must have timed the session out
  * - `connectionFailed`: the WebRTC connection failed
  */
-export type SessionEndReason = "stopped" | "sessionLost" | "connectionFailed";
+export type SessionEndReason =
+	| "stopped"
+	| "sessionLost"
+	| "replaced"
+	| "backendUnreachable"
+	| "connectionFailed";
+
+/** What the transport resolves for a keep-alive */
+export type KeepAliveResult =
+	| { isActive: true; tappersCount: number }
+	| {
+			isActive: false;
+			/** `replaced` when another session has taken over. Omit it otherwise. */
+			reason?: "replaced" | undefined;
+	  };
 
 interface SessionEvents {
 	/** The number of active tappers changed */
 	tappersCount: [count: number];
-	/** The session ended. Emitted once. */
-	end: [reason: SessionEndReason];
+	/**
+	 * Whether the backend answers keep-alives: `false` when one fails, `true` when one succeeds again.
+	 * The session ends with `backendUnreachable` when it stays `false` for `backendUnreachableTimeout`.
+	 */
+	backendReachable: [reachable: boolean];
+	/**
+	 * The session ended. Emitted once, after everything of the session has been released.
+	 * The listeners are removed after this: start a new session to go on.
+	 * @param error What made it end, for `backendUnreachable` and `connectionFailed`
+	 */
+	end: [reason: SessionEndReason, error: MogomogoError | undefined];
 	[event: string]: unknown[];
 }
 
@@ -108,24 +133,39 @@ interface KeepAliveOptions {
 	 * @default 20_000
 	 */
 	keepAliveInterval?: number | undefined;
+	/**
+	 * Milliseconds of failing keep-alives after which the session ends with `backendUnreachable`.
+	 * Match it with `sessionTimeout` of the backend.
+	 * @default 3 * keepAliveInterval
+	 */
+	backendUnreachableTimeout?: number | undefined;
 }
 
+/**
+ * A session is used once: it starts with `start()` and ends with `stop()` or by itself (see {@link SessionEndReason}).
+ * When it ends, it releases everything it holds (the connection, timers, the input device, ...),
+ * so start a new session to go on: nothing of the old one is carried over.
+ */
 abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
-	readonly #keepAlive: () => Promise<
-		{ isActive: true; tappersCount: number } | { isActive: false }
-	>;
+	readonly #keepAlive: () => Promise<KeepAliveResult>;
+	readonly #backendUnreachableTimeout: number;
 	#timer: ReturnType<typeof setInterval> | null = null;
 	#tappersCount = 0;
 	#ended = false;
+	#backendReachable = true;
+	/** `Date.now()` when the backend last answered a keep-alive */
+	#lastReachedAt = Date.now();
 
 	constructor({
 		keepAlive,
 		keepAliveInterval = DEFAULT_KEEP_ALIVE_INTERVAL,
+		backendUnreachableTimeout = keepAliveInterval * 3,
 	}: {
-		keepAlive: () => Promise<{ isActive: true; tappersCount: number } | { isActive: false }>;
+		keepAlive: () => Promise<KeepAliveResult>;
 	} & KeepAliveOptions) {
 		super();
 		this.#keepAlive = keepAlive;
+		this.#backendUnreachableTimeout = backendUnreachableTimeout;
 		this.#timer = setInterval(() => void this.refresh(), keepAliveInterval);
 	}
 
@@ -139,19 +179,32 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		return this.#ended;
 	}
 
-	/** Keep the session alive now and update {@link tappersCount}. Called periodically by itself. */
+	/** Whether the backend answered the last keep-alive */
+	get backendReachable(): boolean {
+		return this.#backendReachable;
+	}
+
+	/**
+	 * Keep the session alive now and update {@link tappersCount}. Called periodically by itself.
+	 * Never rejects: a failure is retried on the next tick, and ends the session when it goes on too long.
+	 */
 	async refresh(): Promise<void> {
 		if (this.#ended) return;
-		let result;
+		let result: KeepAliveResult;
 		try {
-			result = await this.#keepAlive();
-		} catch {
-			// Retried on the next tick. The backend times the session out if it keeps failing.
+			result = await TransportError.call("keepAlive", this.#keepAlive);
+		} catch (error) {
+			if (this.#ended) return;
+			this.#setBackendReachable(false);
+			if (Date.now() - this.#lastReachedAt >= this.#backendUnreachableTimeout)
+				await this.endQuietly("backendUnreachable", error as TransportError);
 			return;
 		}
 		if (this.#ended) return;
+		this.#lastReachedAt = Date.now();
+		this.#setBackendReachable(true);
 		if (!result.isActive) {
-			await this.end("sessionLost");
+			await this.endQuietly(result.reason === "replaced" ? "replaced" : "sessionLost");
 			return;
 		}
 		if (result.tappersCount !== this.#tappersCount) {
@@ -160,12 +213,23 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		}
 	}
 
-	/** Stop the session */
+	#setBackendReachable(reachable: boolean): void {
+		if (reachable === this.#backendReachable) return;
+		this.#backendReachable = reachable;
+		this.emit("backendReachable", reachable);
+	}
+
+	/**
+	 * Stop the session
+	 *
+	 * Everything in the browser is released even when it rejects.
+	 * @throws {@link TransportError} When telling the backend fails (the backend times the session out then)
+	 */
 	async stop(): Promise<void> {
 		await this.end("stopped");
 	}
 
-	protected async end(reason: SessionEndReason): Promise<void> {
+	protected async end(reason: SessionEndReason, error?: MogomogoError): Promise<void> {
 		if (this.#ended) return;
 		this.#ended = true;
 		if (this.#timer !== null) clearInterval(this.#timer);
@@ -173,10 +237,23 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		try {
 			await this.close(reason);
 		} finally {
-			this.emit("end", reason);
+			this.emit("end", reason, error);
+			this.removeAllListeners();
 		}
 	}
 
+	/**
+	 * End the session by itself. Telling the backend may fail here (e.g. offline),
+	 * which is fine: the session has been released, and the backend times it out.
+	 */
+	protected async endQuietly(reason: SessionEndReason, error?: MogomogoError): Promise<void> {
+		await this.end(reason, error).catch(() => {});
+	}
+
+	/**
+	 * Release everything of the session. Release what is in the browser first and tell the backend last,
+	 * so that nothing is left even when the backend cannot be reached.
+	 */
 	protected abstract close(reason: SessionEndReason): Promise<void>;
 }
 
@@ -228,6 +305,13 @@ export interface MutteringSessionOptions extends KeepAliveOptions {
 export interface MutteringSessionEvents extends SessionEvents {
 	/** Emitted every `reminderInterval` while muttering, with the milliseconds since the start */
 	reminder: [elapsed: number];
+	/**
+	 * The input device stopped giving audio (unplugged, the permission revoked, ...).
+	 * The session goes on sending silence: switch the device with {@link MutteringSession.switchInputDevice},
+	 * or stop the session.
+	 * @param deviceId The device which ended (`undefined`: the default device or the given stream)
+	 */
+	inputEnded: [deviceId: string | undefined];
 }
 
 export class MutteringSession extends Session<MutteringSessionEvents> {
@@ -249,6 +333,9 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 	#routing: ChannelRouting;
 	/** Serializes the changes of the input and the channel mode */
 	#change: Promise<unknown> = Promise.resolve();
+	/** Unsubscribes from the input and the connection */
+	readonly #unsubscribers = new Set<() => void>();
+	#unwatchInput: () => void = () => {};
 
 	private constructor(opts: {
 		mutterer: Mutterer;
@@ -259,6 +346,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		mogomogoSessionId: string;
 		deviceId: string | undefined;
 		keepAliveInterval: number | undefined;
+		backendUnreachableTimeout: number | undefined;
 		input: MediaStream;
 		routing: ChannelRouting;
 		createAudioContext: (() => AudioContext) | undefined;
@@ -268,6 +356,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		super({
 			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
 			keepAliveInterval: opts.keepAliveInterval,
+			backendUnreachableTimeout: opts.backendUnreachableTimeout,
 		});
 		this.#mutterer = opts.mutterer;
 		this.#profile = opts.profile;
@@ -280,15 +369,39 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		this.#createAudioContext = opts.createAudioContext;
 		this.unavailableDeviceId = opts.unavailableDeviceId;
 		this.setReminderInterval(opts.reminderInterval);
+		this.#watchInput(opts.input);
 
-		this.#mutterer.onConnectionStateChange((state) => {
-			if (state === "failed") void this.end("connectionFailed");
-		});
+		this.#unsubscribers.add(
+			this.#mutterer.onConnectionStateChange((state) => {
+				if (state === "failed")
+					void this.endQuietly(
+						"connectionFailed",
+						new WebRtcError("Peer connection failed", { reason: "connectionFailed" }),
+					);
+			}),
+		);
+	}
+
+	/** Emit `inputEnded` when a track of the input ends by itself (`stop()` does not fire `ended`) */
+	#watchInput(input: MediaStream): void {
+		this.#unwatchInput();
+		const tracks = input.getAudioTracks();
+		const onEnded = () => {
+			if (!this.ended) this.emit("inputEnded", this.#deviceId);
+		};
+		for (const track of tracks) track.addEventListener("ended", onEnded);
+		this.#unwatchInput = () => {
+			for (const track of tracks) track.removeEventListener("ended", onEnded);
+		};
 	}
 
 	/**
 	 * Start muttering
-	 * @throws {@link MogomogoClientError} When the connection cannot be established
+	 *
+	 * Nothing is left behind when it fails: the captured input is released and the backend is told to stop.
+	 * @throws {@link MediaInputError} When the input device cannot be used
+	 * @throws {@link WebRtcError} When the connection cannot be established
+	 * @throws {@link TransportError} When the transport fails
 	 * @throws `AbortError` When {@link MutteringSessionOptions.signal} is aborted while starting
 	 */
 	static async start({
@@ -304,6 +417,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		rtcConfiguration = DEFAULT_RTC_CONFIGURATION,
 		connectionTimeout,
 		keepAliveInterval,
+		backendUnreachableTimeout,
 		signal,
 		mediaDevices,
 	}: MutteringSessionOptions): Promise<MutteringSession> {
@@ -352,6 +466,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		} catch (error) {
 			await routing?.close();
 			if (!givenStream) for (const track of input.getTracks()) track.stop();
+			// Best effort: otherwise the backend times it out
 			if (mogomogoSessionId !== undefined)
 				await transport.stop({ mogomogoSessionId }).catch(() => {});
 			throw error;
@@ -366,6 +481,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 			mogomogoSessionId: mogomogoSessionId!,
 			deviceId: givenStream ? undefined : deviceId,
 			keepAliveInterval,
+			backendUnreachableTimeout,
 			input,
 			routing,
 			createAudioContext,
@@ -374,7 +490,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
-			throw abortError();
+			throw signal.reason ?? abortError();
 		}
 		void session.refresh();
 		return session;
@@ -436,7 +552,11 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		return this.#mutterer.peerConnection;
 	}
 
-	/** Switch the input device without interrupting the tappers */
+	/**
+	 * Switch the input device without interrupting the tappers
+	 * @throws {@link MediaInputError} When the device cannot be used (the current one stays)
+	 * @throws `AbortError` When the session ends while switching
+	 */
 	async switchInputDevice(deviceId: string | undefined): Promise<void> {
 		await this.#serialize(async () => {
 			if (!this.#ownsStream)
@@ -447,29 +567,45 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 				...(this.#mediaDevices ? { mediaDevices: this.#mediaDevices } : {}),
 			});
 			try {
-				await this.#replace(input, this.#routing.mode);
+				await this.#replace(input, this.#routing.mode, deviceId);
 			} catch (error) {
 				for (const track of input.getTracks()) track.stop();
 				throw error;
 			}
-			this.#deviceId = deviceId;
 		});
 	}
 
-	/** Change which channels of the input are sent, without interrupting the tappers */
+	/**
+	 * Change which channels of the input are sent, without interrupting the tappers
+	 * @throws {@link MediaInputError} (`processingFailed`) When Web Audio fails (the current mode stays)
+	 * @throws `AbortError` When the session ends while changing
+	 */
 	async setChannelMode(mode: ChannelMode): Promise<void> {
 		await this.#serialize(async () => {
 			if (mode === this.#routing.mode) return;
-			await this.#replace(this.#input, mode);
+			await this.#replace(this.#input, mode, this.#deviceId);
 		});
 	}
 
-	async #replace(input: MediaStream, mode: ChannelMode): Promise<void> {
+	/**
+	 * Send {@link input} in {@link mode} instead.
+	 * Either everything is replaced, or nothing is (and what was made for the new one is released).
+	 */
+	async #replace(
+		input: MediaStream,
+		mode: ChannelMode,
+		deviceId: string | undefined,
+	): Promise<void> {
+		this.#throwIfEnded();
 		const routing = await routeChannels(input, mode, {
 			createAudioContext: this.#createAudioContext,
 		});
 		try {
-			await this.#mutterer.replaceStream(routing.stream);
+			this.#throwIfEnded();
+			await WebRtcError.negotiate("Replacing the tracks", () =>
+				this.#mutterer.replaceStream(routing.stream),
+			);
+			this.#throwIfEnded();
 		} catch (error) {
 			await routing.close();
 			throw error;
@@ -478,9 +614,16 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		const previousRouting = this.#routing;
 		this.#input = input;
 		this.#routing = routing;
+		this.#deviceId = deviceId;
+		if (previousInput !== input) this.#watchInput(input);
 		await previousRouting.close();
 		if (this.#ownsStream && previousInput !== input)
 			for (const track of previousInput.getTracks()) track.stop();
+	}
+
+	/** A change still running when the session ends gives up, so that it does not keep a device open */
+	#throwIfEnded(): void {
+		if (this.ended) throw abortError();
 	}
 
 	#serialize<T>(change: () => Promise<T>): Promise<T> {
@@ -491,10 +634,15 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 
 	protected async close(): Promise<void> {
 		this.setReminderInterval(undefined);
-		await this.#change;
-		await this.#mutterer.stop({ stopTracks: false });
+		this.#unwatchInput();
+		for (const unsubscribe of this.#unsubscribers) unsubscribe();
+		this.#unsubscribers.clear();
+		// Closes the connection at once, then tells the backend (awaited last)
+		const stopping = this.#mutterer.stop({ stopTracks: false });
+		// Not waiting for a change in progress (it may wait for a permission prompt): it gives up by itself
 		await this.#routing.close();
 		if (this.#ownsStream) for (const track of this.#input.getTracks()) track.stop();
+		await stopping;
 	}
 }
 
@@ -539,6 +687,7 @@ export class TappingSession extends Session<TappingSessionEvents> {
 	readonly #mediaElement: HTMLMediaElement;
 	readonly mogomogoSessionId: string;
 	#playbackBlocked = false;
+	readonly #unsubscribeConnectionState: () => void;
 
 	private constructor(opts: {
 		tapper: Tapper;
@@ -546,23 +695,32 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		mogomogoSessionId: string;
 		transport: TappingTransport;
 		keepAliveInterval: number | undefined;
+		backendUnreachableTimeout: number | undefined;
 	}) {
 		super({
 			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
 			keepAliveInterval: opts.keepAliveInterval,
+			backendUnreachableTimeout: opts.backendUnreachableTimeout,
 		});
 		this.#tapper = opts.tapper;
 		this.#mediaElement = opts.mediaElement;
 		this.mogomogoSessionId = opts.mogomogoSessionId;
 
-		this.#tapper.onConnectionStateChange((state) => {
-			if (state === "failed") void this.end("connectionFailed");
+		this.#unsubscribeConnectionState = this.#tapper.onConnectionStateChange((state) => {
+			if (state === "failed")
+				void this.endQuietly(
+					"connectionFailed",
+					new WebRtcError("Peer connection failed", { reason: "connectionFailed" }),
+				);
 		});
 	}
 
 	/**
 	 * Start tapping and playing
-	 * @throws {@link MogomogoClientError} When the connection cannot be established
+	 *
+	 * Nothing is left behind when it fails: the connection is closed and the backend is told to stop.
+	 * @throws {@link WebRtcError} When the connection cannot be established
+	 * @throws {@link TransportError} When the transport fails
 	 * @throws `AbortError` When {@link TappingSessionOptions.signal} is aborted while starting
 	 */
 	static async start({
@@ -574,6 +732,7 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		jitterBufferTarget,
 		connectionTimeout,
 		keepAliveInterval,
+		backendUnreachableTimeout,
 		signal,
 	}: TappingSessionOptions): Promise<TappingSession> {
 		signal?.throwIfAborted();
@@ -604,6 +763,7 @@ export class TappingSession extends Session<TappingSessionEvents> {
 				},
 			});
 		} catch (error) {
+			// Best effort: otherwise the backend times it out
 			if (mogomogoSessionId !== undefined)
 				await transport.stop({ mogomogoSessionId }).catch(() => {});
 			throw error;
@@ -619,10 +779,11 @@ export class TappingSession extends Session<TappingSessionEvents> {
 			mogomogoSessionId: mogomogoSessionId!,
 			transport,
 			keepAliveInterval,
+			backendUnreachableTimeout,
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
-			throw abortError();
+			throw signal.reason ?? abortError();
 		}
 		await session.resume();
 		void session.refresh();
@@ -661,6 +822,7 @@ export class TappingSession extends Session<TappingSessionEvents> {
 	 * @returns Whether it is playing
 	 */
 	async resume(): Promise<boolean> {
+		if (this.ended) return false;
 		let blocked = false;
 		try {
 			await this.#mediaElement.play();
@@ -675,8 +837,10 @@ export class TappingSession extends Session<TappingSessionEvents> {
 	}
 
 	protected async close(): Promise<void> {
+		this.#unsubscribeConnectionState();
 		this.#mediaElement.pause();
 		this.#mediaElement.srcObject = null;
+		// Closes the connection at once, then tells the backend
 		await this.#tapper.stop();
 	}
 }

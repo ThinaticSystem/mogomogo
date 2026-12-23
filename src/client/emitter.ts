@@ -14,9 +14,23 @@ export class Emitter<TEvents extends Record<string, unknown[]>> {
 		};
 	}
 
+	/**
+	 * Call the listeners. A listener which throws does not stop the others nor the caller:
+	 * the error is rethrown asynchronously (reported as uncaught), as `EventTarget` does.
+	 */
 	protected emit<K extends keyof TEvents>(event: K, ...args: TEvents[K]): void {
-		for (const listener of this.#listeners.get(event) ?? []) {
-			(listener as unknown as (...args: TEvents[K]) => void)(...args);
+		for (const listener of [...(this.#listeners.get(event) ?? [])]) {
+			try {
+				(listener as unknown as (...args: TEvents[K]) => void)(...args);
+			} catch (error) {
+				queueMicrotask(() => {
+					throw error;
+				});
+			}
 		}
+	}
+
+	protected removeAllListeners(): void {
+		this.#listeners.clear();
 	}
 }

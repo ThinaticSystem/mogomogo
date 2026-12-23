@@ -1,5 +1,7 @@
 import type { OpusParameters } from "./sdp.ts";
 
+import { MediaInputError } from "./error.ts";
+
 /** How the audio is captured, encoded and sent */
 export interface AudioProfile {
 	/** Constraints passed to `getUserMedia()` */
@@ -73,9 +75,12 @@ export const withMaxBitrate = (profile: AudioProfile, maxBitrate: number): Audio
 	maxBitrate,
 });
 
-/** Audio input devices. Their labels may be empty until the permission to use a microphone is granted. */
+/**
+ * Audio input devices. Their labels may be empty until the permission to use a microphone is granted.
+ * @throws {@link MediaInputError} When the devices cannot be listed or the permission is denied
+ */
 export const listAudioInputDevices = async ({
-	mediaDevices = navigator.mediaDevices,
+	mediaDevices = defaultMediaDevices(),
 	requestPermission = false,
 }: {
 	mediaDevices?: MediaDevices | undefined;
@@ -85,14 +90,32 @@ export const listAudioInputDevices = async ({
 	 */
 	requestPermission?: boolean | undefined;
 } = {}): Promise<MediaDeviceInfo[]> => {
-	const list = async () =>
-		(await mediaDevices.enumerateDevices()).filter(({ kind }) => kind === "audioinput");
-	const devices = await list();
-	if (!requestPermission || isAudioInputPermitted(devices)) return devices;
+	try {
+		const devices = await listAudioInputs(requireMediaDevices(mediaDevices));
+		if (!requestPermission || isAudioInputPermitted(devices)) return devices;
 
-	const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
-	for (const track of stream.getTracks()) track.stop();
-	return await list();
+		const stream = await requireMediaDevices(mediaDevices).getUserMedia({
+			audio: true,
+			video: false,
+		});
+		for (const track of stream.getTracks()) track.stop();
+		return await listAudioInputs(requireMediaDevices(mediaDevices));
+	} catch (thrown) {
+		throw MediaInputError.from(thrown);
+	}
+};
+
+const listAudioInputs = async (mediaDevices: MediaDevices) =>
+	(await mediaDevices.enumerateDevices()).filter(({ kind }) => kind === "audioinput");
+
+/** `navigator.mediaDevices`, which is `undefined` out of a secure context (e.g. `http:`) */
+const defaultMediaDevices = (): MediaDevices | undefined =>
+	typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
+
+const requireMediaDevices = (mediaDevices: MediaDevices | undefined): MediaDevices => {
+	if (typeof mediaDevices?.getUserMedia !== "function")
+		throw new MediaInputError("This browser cannot capture audio here", { reason: "notSupported" });
+	return mediaDevices;
 };
 
 /**
@@ -107,29 +130,37 @@ export const isAudioInputPermitted = (devices: readonly MediaDeviceInfo[]): bool
  * (as opposed to the permission being denied)
  */
 export const isDeviceUnavailableError = (error: unknown): boolean =>
-	error instanceof Error &&
-	(error.name === "OverconstrainedError" || error.name === "NotFoundError");
+	error instanceof MediaInputError
+		? error.reason === "notFound"
+		: error instanceof Error &&
+			(error.name === "OverconstrainedError" || error.name === "NotFoundError");
 
 /**
  * Get an audio stream from an input device with the given profile
  * @param opts.deviceId `MediaDeviceInfo.deviceId` of the input device
+ * @throws {@link MediaInputError} When the input cannot be used (`reason` tells why)
  */
 export const getAudioStream = async ({
 	profile,
 	deviceId,
-	mediaDevices = navigator.mediaDevices,
+	mediaDevices = defaultMediaDevices(),
 }: {
 	profile: AudioProfile;
 	deviceId?: string | undefined;
-	mediaDevices?: MediaDevices;
+	mediaDevices?: MediaDevices | undefined;
 }): Promise<MediaStream> => {
-	const stream = await mediaDevices.getUserMedia({
-		audio: {
-			...profile.constraints,
-			...(deviceId !== undefined ? { deviceId: { exact: deviceId } } : {}),
-		},
-		video: false,
-	});
+	let stream: MediaStream;
+	try {
+		stream = await requireMediaDevices(mediaDevices).getUserMedia({
+			audio: {
+				...profile.constraints,
+				...(deviceId !== undefined ? { deviceId: { exact: deviceId } } : {}),
+			},
+			video: false,
+		});
+	} catch (thrown) {
+		throw MediaInputError.from(thrown);
+	}
 	for (const track of stream.getAudioTracks()) {
 		track.contentHint = profile.contentHint;
 	}
