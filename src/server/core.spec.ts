@@ -306,6 +306,26 @@ suite.concurrent("Mogomogo", () => {
 		);
 	});
 
+	test("reads the mutterer session once on a keep-alive of a tapper", async ({ expect }) => {
+		const { mogomogo, storage } = setup();
+		const mutterer = await startMuttering(mogomogo);
+		const tapper = await mogomogo.startTapping({
+			muttererMogomogoSessionId: mutterer.session.mogomogoSessionId,
+		});
+		const load = storage.loadMuttererSession.bind(storage);
+		let loads = 0;
+		storage.loadMuttererSession = async (id) => {
+			loads++;
+			return load(id);
+		};
+
+		await mogomogo.keepTappingAlive({
+			mogomogoSessionId: tapper.session.mogomogoSessionId,
+			canKeepTapping: () => true,
+		});
+		expect(loads).toBe(1);
+	});
+
 	test("closes the tracks of tappers which stopped keeping alive on clean-up", async ({
 		expect,
 	}) => {

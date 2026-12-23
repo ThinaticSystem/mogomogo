@@ -446,9 +446,10 @@ export class Mogomogo<
 	}): Promise<{ isMuttererActive: boolean; tappersCount: number }> {
 		const session = await this.#loadActiveTapperSession(mogomogoSessionId);
 		const { muttererMogomogoSessionId } = session;
+		// Read once, for both asking the application and telling whether the mutterer is active
+		const mutterer = await this.#storageProvider.loadMuttererSession(muttererMogomogoSessionId);
 
 		if (canKeepTapping) {
-			const mutterer = await this.#storageProvider.loadMuttererSession(muttererMogomogoSessionId);
 			const allowed = await canKeepTapping({
 				muttererMogomogoSessionId,
 				mogomogoKey: mutterer?.mogomogoKey ?? null,
@@ -460,9 +461,7 @@ export class Mogomogo<
 		}
 
 		await this.#storageProvider.touchTapperSession(mogomogoSessionId, this.#config.now());
-		const isMuttererActive = await this.isMutteringActive({
-			mogomogoSessionId: muttererMogomogoSessionId,
-		});
+		const isMuttererActive = mutterer !== null && this.#isActive(mutterer);
 		return {
 			isMuttererActive,
 			tappersCount: isMuttererActive ? await this.countTappers({ muttererMogomogoSessionId }) : 0,
