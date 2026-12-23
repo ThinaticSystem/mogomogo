@@ -109,10 +109,16 @@ export class MemoryStorageProvider implements StorageProvider {
 		return count;
 	}
 
-	async deleteOutdatedTapperSessions(olderThan: Date): Promise<void> {
-		for (const [id, { lastActiveAt }] of this.#tappers) {
-			if (lastActiveAt.getTime() < olderThan.getTime()) this.#tappers.delete(id);
+	async deleteOutdatedTapperSessions(
+		olderThan: Date,
+	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]> {
+		const deleted: { mogomogoSessionId: MogomogoSessionId; session: TapperSession }[] = [];
+		for (const [mogomogoSessionId, session] of this.#tappers) {
+			if (session.lastActiveAt.getTime() >= olderThan.getTime()) continue;
+			this.#tappers.delete(mogomogoSessionId);
+			deleted.push({ mogomogoSessionId, session: cloneTapper(session) });
 		}
+		return deleted;
 	}
 
 	async saveMogomogo(

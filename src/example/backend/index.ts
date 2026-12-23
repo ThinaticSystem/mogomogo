@@ -81,9 +81,14 @@ const api = await runWithEnvironmentVariables(async function* () {
 				return sessions.length;
 			},
 			deleteOutdatedTapperSessions: async (olderThan) => {
-				await db.tapperSessions.Delete(
-					({ lastActiveAt }) => lastActiveAt.getTime() < olderThan.getTime(),
-				);
+				const outdated = ({ lastActiveAt }: { lastActiveAt: Date }) =>
+					lastActiveAt.getTime() < olderThan.getTime();
+				const sessions = await db.tapperSessions.List(outdated);
+				await db.tapperSessions.Delete(outdated);
+				return sessions.map(({ mogomogoSessionId, ...session }) => ({
+					mogomogoSessionId,
+					session,
+				}));
 			},
 			saveMogomogo: (mogomogoKey, record) => mogomogos.saveMogomogo(mogomogoKey, record),
 			loadMogomogo: (mogomogoKey) => mogomogos.loadMogomogo(mogomogoKey),

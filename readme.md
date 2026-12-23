@@ -55,6 +55,8 @@ await mogomogo.closeMogomogo({ mogomogoKey }); // whoever is muttering
 const { session, toBrowser } = await mogomogo.tapMogomogo({ mogomogoKey });
 await mogomogo.renegotiateTapperSession({ mogomogoSessionId, sessionDescription });
 await mogomogo.keepTappingAlive({ mogomogoSessionId }); // => { isMuttererActive, tappersCount }
+// Ask on every keep-alive whether the tapper may still tap (e.g. not blocked since): stopped when not
+await mogomogo.keepTappingAlive({ mogomogoSessionId, canKeepTapping: ({ mogomogoKey }) => allowed(mogomogoKey) });
 await mogomogo.stopTapping({ mogomogoSessionId });
 
 // Public state

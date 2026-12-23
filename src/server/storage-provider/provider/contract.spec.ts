@@ -58,6 +58,30 @@ for (const [name, create] of providers) {
 			expect(await storage.countTapperSessions("other", { activeSince: t(0) })).toBe(0);
 		});
 
+		test("deletes outdated tapper sessions and returns them", async ({ expect }) => {
+			const storage = create();
+			const tapper = (lastActiveAt: Date) => ({
+				webRtcServerSessionId: "w",
+				muttererMogomogoSessionId: "m1",
+				tracks: [{ mid: "0" }],
+				createdAt: t(0),
+				lastActiveAt,
+			});
+			await storage.saveTapperSession("old", tapper(t(0)));
+			await storage.saveTapperSession("touched", tapper(t(0)));
+			await storage.saveTapperSession("stopped", tapper(t(0)));
+			await storage.saveTapperSession("new", tapper(t(20)));
+			await storage.touchTapperSession("touched", t(15));
+			await storage.deleteTapperSession("stopped");
+
+			expect(await storage.deleteOutdatedTapperSessions(t(10))).toEqual([
+				{ mogomogoSessionId: "old", session: tapper(t(0)) },
+			]);
+			expect(await storage.loadTapperSession("old")).toBeNull();
+			expect(await storage.loadTapperSession("touched")).not.toBeNull();
+			expect(await storage.deleteOutdatedTapperSessions(t(10))).toEqual([]);
+		});
+
 		test("lists mogomogos by activity", async ({ expect }) => {
 			const storage = create();
 			for (const [key, seconds] of [

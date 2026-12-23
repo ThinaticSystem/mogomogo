@@ -273,6 +273,58 @@ suite.concurrent("Mogomogo", () => {
 		);
 	});
 
+	test("stops a tapper which may not keep tapping any more", async ({ expect }) => {
+		const { mogomogo, closed } = setup();
+		const fromBrowser = {
+			sessionDescription: { sdp: "offer-sdp" },
+			tracks: [{ trackName: "audio", mid: "0" }],
+		};
+		await mogomogo.openMogomogo({ mogomogoKey: "alice", fromBrowser });
+		const tapper = await mogomogo.tapMogomogo({ mogomogoKey: "alice" });
+		const id = tapper.session.mogomogoSessionId;
+		const asked: unknown[] = [];
+
+		expect(
+			await mogomogo.keepTappingAlive({
+				mogomogoSessionId: id,
+				canKeepTapping: (mutterer) => {
+					asked.push(mutterer.mogomogoKey);
+					return true;
+				},
+			}),
+		).toMatchObject({ isMuttererActive: true, tappersCount: 1 });
+
+		// e.g. alice has blocked the user
+		expect(
+			await mogomogo.keepTappingAlive({ mogomogoSessionId: id, canKeepTapping: () => false }),
+		).toEqual({ isMuttererActive: false, tappersCount: 0 });
+		expect(asked).toEqual(["alice"]);
+		expect(closed.at(-1)).toMatchObject({ kind: "receive", mids: ["0"] });
+		expect((await mogomogo.getMogomogo({ mogomogoKey: "alice" })).tappersCount).toBe(0);
+		await expect(mogomogo.keepTappingAlive({ mogomogoSessionId: id })).rejects.toBeInstanceOf(
+			MogomogoSessionNotFoundError,
+		);
+	});
+
+	test("closes the tracks of tappers which stopped keeping alive on clean-up", async ({
+		expect,
+	}) => {
+		const { mogomogo, closed, advance } = setup();
+		const mutterer = await startMuttering(mogomogo);
+		const id = mutterer.session.mogomogoSessionId;
+		await mogomogo.startTapping({ muttererMogomogoSessionId: id });
+
+		advance(5_000);
+		await mogomogo.keepMutteringAlive({ mogomogoSessionId: id });
+		advance(6_000);
+		await mogomogo.keepMutteringAlive({ mogomogoSessionId: id });
+		await mogomogo.cleanUpOutdatedSessions();
+
+		expect(closed).toEqual([
+			{ kind: "receive", sessionId: "webrtc-2", mids: ["0"], renegotiate: false },
+		]);
+	});
+
 	suite("errors", () => {
 		test("wraps what the WebRTC server provider throws, telling the failed method", async ({
 			expect,

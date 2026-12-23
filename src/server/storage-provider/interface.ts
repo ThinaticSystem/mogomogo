@@ -82,8 +82,14 @@ export interface StorageProvider<TErrorDetails = unknown> {
 		muttererMogomogoSessionId: MogomogoSessionId,
 		opts: { activeSince: Date },
 	): Promise<number>;
-	/** Delete tapper sessions whose {@link TapperSession.lastActiveAt} is older than {@link olderThan} */
-	deleteOutdatedTapperSessions(olderThan: Date): Promise<void>;
+	/**
+	 * Delete tapper sessions whose {@link TapperSession.lastActiveAt} is older than {@link olderThan}
+	 * @returns The deleted sessions, whose tracks Mogomogo closes on the WebRTC server
+	 *          (a tapper which stopped keeping alive may still be pulling them)
+	 */
+	deleteOutdatedTapperSessions(
+		olderThan: Date,
+	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]>;
 
 	saveMogomogo(mogomogoKey: MogomogoKey, record: ReadonlyRecursive<MogomogoRecord>): Promise<void>;
 	loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord>;

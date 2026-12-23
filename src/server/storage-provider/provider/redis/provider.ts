@@ -152,6 +152,8 @@ export class RedisStorageProvider implements StorageProvider {
 			this.#redis
 				.zadd(tappersOf, session.lastActiveAt.getTime(), mogomogoSessionId)
 				.then(() => this.#redis.pexpire(tappersOf, this.#keyTtl)),
+			// Every tapper, to find the outdated ones on clean-up
+			this.#redis.zadd(this.#key("tappers"), session.lastActiveAt.getTime(), mogomogoSessionId),
 		]);
 	}
 
@@ -176,6 +178,7 @@ export class RedisStorageProvider implements StorageProvider {
 		const session = await this.loadTapperSession(mogomogoSessionId);
 		await Promise.all([
 			this.#redis.del(this.#key("tapper", mogomogoSessionId)),
+			this.#redis.zrem(this.#key("tappers"), mogomogoSessionId),
 			session &&
 				this.#redis.zrem(
 					this.#key("tappersOf", session.muttererMogomogoSessionId),
@@ -194,8 +197,20 @@ export class RedisStorageProvider implements StorageProvider {
 		return this.#redis.zcount(key, activeSince.getTime(), "+inf");
 	}
 
-	async deleteOutdatedTapperSessions(_olderThan: Date): Promise<void> {
-		// Left to the TTL of the keys and `countTapperSessions()`
+	async deleteOutdatedTapperSessions(
+		olderThan: Date,
+	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]> {
+		const key = this.#key("tappers");
+		const ids = await this.#redis.zrangebyscore(key, "-inf", `(${olderThan.getTime()}`);
+		const deleted: { mogomogoSessionId: MogomogoSessionId; session: TapperSession }[] = [];
+		for (const mogomogoSessionId of ids) {
+			const session = await this.loadTapperSession(mogomogoSessionId);
+			await this.deleteTapperSession(mogomogoSessionId);
+			// Gone by the TTL of the key already, or touched meanwhile
+			if (session && session.lastActiveAt.getTime() < olderThan.getTime())
+				deleted.push({ mogomogoSessionId, session });
+		}
+		return deleted;
 	}
 
 	// #endregion

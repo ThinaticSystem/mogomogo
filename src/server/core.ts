@@ -424,21 +424,48 @@ export class Mogomogo<
 
 	/**
 	 * Keep the tapper session alive. Call this more often than `sessionTimeout`.
+	 * @param opts.canKeepTapping Whether the tapper may still tap the mutterer, asked on every keep-alive
+	 *                            (e.g. `false` once the user of the mogomogo has blocked the requesting user).
+	 *                            When `false`, the tapper session is stopped (its tracks are closed),
+	 *                            and it is told as if the mutterer had stopped.
 	 * @returns Whether the mutterer is still active and the number of active tappers (including this one)
 	 * @throws {@link MogomogoSessionNotFoundError} When the tapper session has already timed out or stopped
 	 */
-	async keepTappingAlive({ mogomogoSessionId }: { mogomogoSessionId: string }) {
+	async keepTappingAlive({
+		mogomogoSessionId,
+		canKeepTapping,
+	}: {
+		mogomogoSessionId: string;
+		canKeepTapping?:
+			| ((mutterer: {
+					muttererMogomogoSessionId: MogomogoSessionId;
+					/** The mogomogo the mutterer mutters in, if any */
+					mogomogoKey: MogomogoKey | null;
+			  }) => boolean | Promise<boolean>)
+			| undefined;
+	}): Promise<{ isMuttererActive: boolean; tappersCount: number }> {
 		const session = await this.#loadActiveTapperSession(mogomogoSessionId);
-		await this.#storageProvider.touchTapperSession(mogomogoSessionId, this.#config.now());
+		const { muttererMogomogoSessionId } = session;
 
+		if (canKeepTapping) {
+			const mutterer = await this.#storageProvider.loadMuttererSession(muttererMogomogoSessionId);
+			const allowed = await canKeepTapping({
+				muttererMogomogoSessionId,
+				mogomogoKey: mutterer?.mogomogoKey ?? null,
+			});
+			if (!allowed) {
+				await this.stopTapping({ mogomogoSessionId });
+				return { isMuttererActive: false, tappersCount: 0 };
+			}
+		}
+
+		await this.#storageProvider.touchTapperSession(mogomogoSessionId, this.#config.now());
 		const isMuttererActive = await this.isMutteringActive({
-			mogomogoSessionId: session.muttererMogomogoSessionId,
+			mogomogoSessionId: muttererMogomogoSessionId,
 		});
 		return {
 			isMuttererActive,
-			tappersCount: isMuttererActive
-				? await this.countTappers({ muttererMogomogoSessionId: session.muttererMogomogoSessionId })
-				: 0,
+			tappersCount: isMuttererActive ? await this.countTappers({ muttererMogomogoSessionId }) : 0,
 		};
 	}
 
@@ -656,8 +683,9 @@ export class Mogomogo<
 	 * When the storage provider implements `tryLock()`, only one process does it at a time,
 	 * and the others return immediately.
 	 *
-	 * NOTE: This only cleans up the storage.
-	 *       The WebRTC server is expected to discard its sessions which have no traffic by itself.
+	 * The tracks of the tapper sessions forgotten here are closed on the WebRTC server, as their tappers may still
+	 * be pulling them without keeping alive. The WebRTC server is expected to discard the other sessions without
+	 * traffic by itself.
 	 * @returns Keys of the mogomogos closed because their mutterer stopped keeping alive
 	 *          (e.g. to tell the users that the mogomogo has been closed)
 	 */
@@ -674,10 +702,21 @@ export class Mogomogo<
 		await Promise.all(
 			closedMogomogoKeys.map((mogomogoKey) => this.#storageProvider.deleteMogomogo(mogomogoKey)),
 		);
-		await Promise.all([
+		const [, outdatedTappers] = await Promise.all([
 			this.#storageProvider.deleteOutdatedMuttererSessions(olderThan),
 			this.#storageProvider.deleteOutdatedTapperSessions(olderThan),
 		]);
+		// A tapper which stopped keeping alive (e.g. one which is not allowed any more, or a broken client)
+		// may still be pulling the tracks: close them, so that only the tappers keeping alive can listen
+		await Promise.all(
+			outdatedTappers.map(({ session }) =>
+				this.#closeTracksQuietly({
+					kind: "receive",
+					sessionId: session.webRtcServerSessionId,
+					tracks: session.tracks,
+				}),
+			),
+		);
 		return { closedMogomogoKeys };
 	}
 }
