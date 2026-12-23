@@ -2,7 +2,8 @@
  * Server-side API of Mogomogo
  * @module
  */
-export type { MogomogoConfig } from "./server/core.ts";
+export type { MogomogoConfig, MogomogoServerErrorOf } from "./server/core.ts";
+export type { ErrorDetailsOf } from "./server/error-details.ts";
 export type {
 	MogomogoSessionId,
 	MuttererSession,
@@ -19,9 +20,24 @@ export type { MogomogoSessionNotFoundReason } from "./server/error.ts";
 export type { StorageOperation } from "./server/storage-provider/interface.ts";
 export type { WebRtcServerOperation } from "./server/web-rtc-server-provider/interface.ts";
 
-export { MogomogoError } from "./error.ts";
+export type { MogomogoServerError } from "./server/error-union.ts";
+
+export { isMogomogoError, MogomogoError } from "./error.ts";
 export { Mogomogo } from "./server/core.ts";
-export { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./server/error.ts";
-export { StorageProviderError } from "./server/storage-provider/interface.ts";
+export { ERROR_DETAILS } from "./server/error-details.ts";
+export { isMogomogoServerError } from "./server/error-union.ts";
+export {
+	isMogomogoNotFoundError,
+	isMogomogoSessionNotFoundError,
+	MogomogoNotFoundError,
+	MogomogoSessionNotFoundError,
+} from "./server/error.ts";
+export {
+	isStorageProviderError,
+	StorageProviderError,
+} from "./server/storage-provider/interface.ts";
 export { MemoryStorageProvider } from "./server/storage-provider/provider/memory/provider.ts";
-export { WebRtcServerProviderError } from "./server/web-rtc-server-provider/interface.ts";
+export {
+	isWebRtcServerProviderError,
+	WebRtcServerProviderError,
+} from "./server/web-rtc-server-provider/interface.ts";

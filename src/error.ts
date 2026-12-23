@@ -1,9 +1,10 @@
 /**
  * Base class of every error Mogomogo throws, on the server and in the browser
  *
- * Catch this to handle all the failures Mogomogo expects (a session gone, the WebRTC server or the storage failing,
- * the connection failing, ...), and switch on {@link MogomogoError.code} to tell them apart.
- * `code` keeps working when `instanceof` does not (e.g. two copies of Mogomogo are bundled).
+ * Tell the errors apart with the `is...Error()` functions (e.g. `isWebRtcError()`),
+ * or narrow the union types (`MogomogoServerError`, `MogomogoClientError`) by switching on `code`.
+ * Both keep working when `instanceof` does not (e.g. two copies of Mogomogo are bundled)
+ * and when the classes are reorganized, so prefer them to `instanceof`.
  *
  * The underlying error, if any, is in `cause`.
  *
@@ -19,3 +20,22 @@ export abstract class MogomogoError extends Error {
 		this.name = "MogomogoError";
 	}
 }
+
+/** Whether {@link thrown} is an error of Mogomogo with {@link code} (by its `code`, not by `instanceof`) */
+export const hasMogomogoErrorCode = (thrown: unknown, code: string): boolean =>
+	thrown instanceof Error && (thrown as { code?: unknown }).code === code;
+
+const CODES = new Set([
+	"SESSION_NOT_FOUND",
+	"MOGOMOGO_NOT_FOUND",
+	"STORAGE_PROVIDER_ERROR",
+	"WEB_RTC_SERVER_PROVIDER_ERROR",
+	"CF_REALTIME_API_ERROR",
+	"WEB_RTC_ERROR",
+	"MEDIA_INPUT_ERROR",
+	"TRANSPORT_ERROR",
+]);
+
+/** Whether {@link thrown} is any error of Mogomogo */
+export const isMogomogoError = (thrown: unknown): thrown is MogomogoError =>
+	thrown instanceof Error && CODES.has((thrown as { code?: unknown }).code as string);

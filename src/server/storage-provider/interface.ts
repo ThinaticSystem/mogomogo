@@ -1,7 +1,8 @@
 import type { ReadonlyRecursive } from "../../util/type.ts";
 import type { PublishedTrack } from "../types.ts";
 
-import { MogomogoError } from "../../error.ts";
+import { hasMogomogoErrorCode, MogomogoError } from "../../error.ts";
+import { ERROR_DETAILS } from "../error-details.ts";
 
 // #region Schema
 export type MogomogoSessionId = string;
@@ -47,7 +48,13 @@ export interface MogomogoRecord {
  * Implement this interface with the storage of your application (RDB, Redis, memory, ...).
  * Mogomogo never stores who the users are: binding sessions to users (if needed) is up to the application.
  */
-export interface StorageProvider {
+export interface StorageProvider<TErrorDetails = unknown> {
+	/**
+	 * Type only, never set: the type of {@link StorageProviderError.details} this provider throws.
+	 * See {@link ERROR_DETAILS}.
+	 */
+	readonly [ERROR_DETAILS]?: TErrorDetails | undefined;
+
 	saveMuttererSession(
 		mogomogoSessionId: MogomogoSessionId,
 		session: ReadonlyRecursive<MuttererSession>,
@@ -106,17 +113,34 @@ export type StorageOperation = Exclude<keyof StorageProvider, symbol>;
  *
  * Mogomogo wraps whatever a {@link StorageProvider} throws in this, with the original error as `cause`.
  */
-export class StorageProviderError extends MogomogoError {
+export class StorageProviderError<TDetails = unknown> extends MogomogoError {
 	readonly code = "STORAGE_PROVIDER_ERROR";
 	/** The method of the storage provider which failed, when known */
 	readonly operation: StorageOperation | undefined;
+	/**
+	 * What the provider tells about the failure, typed by the provider.
+	 * `undefined` when the provider threw something else, which is then in `cause`.
+	 */
+	readonly details: TDetails | undefined;
 
 	constructor(
 		message?: string,
-		{ operation, ...options }: ErrorOptions & { operation?: StorageOperation | undefined } = {},
+		{
+			operation,
+			details,
+			...options
+		}: ErrorOptions & {
+			operation?: StorageOperation | undefined;
+			details?: TDetails | undefined;
+		} = {},
 	) {
 		super(message, options);
 		this.name = "StorageProviderError";
 		this.operation = operation;
+		this.details = details;
 	}
 }
+
+/** Whether {@link thrown} is a {@link StorageProviderError} */
+export const isStorageProviderError = (thrown: unknown): thrown is StorageProviderError =>
+	hasMogomogoErrorCode(thrown, "STORAGE_PROVIDER_ERROR");

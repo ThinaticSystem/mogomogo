@@ -3,7 +3,9 @@ import type { PublishedTrack, SessionDescription, SessionDescriptionSdp } from "
 import type { AudioProfile } from "./audio.ts";
 import type { ChannelMode, ChannelRouting } from "./channel.ts";
 import type { OpusParameters } from "./sdp.ts";
+import type { TapperOptions } from "./tapper.ts";
 
+import { isMogomogoError } from "../error.ts";
 import {
 	AUDIO_PROFILES,
 	getAudioStream,
@@ -119,6 +121,10 @@ interface SessionEvents {
 	 * @param error The failure of the keep-alive, when `false`
 	 */
 	backendReachable: [reachable: boolean, error: TransportError | undefined];
+	/** The connection was lost, and a new one is being made (the tappers do not hear the mutterer meanwhile) */
+	reconnecting: [];
+	/** A new connection has been made. {@link Session.mogomogoSessionId} has changed. */
+	reconnected: [];
 	/**
 	 * The session ended. Emitted once, after everything of the session has been released.
 	 * The listeners are removed after this: start a new session to go on.
@@ -128,7 +134,7 @@ interface SessionEvents {
 	[event: string]: unknown[];
 }
 
-interface KeepAliveOptions {
+interface SessionOptions {
 	/**
 	 * Milliseconds between keep-alives. Keep it well below `sessionTimeout` of the backend.
 	 * @default 20_000
@@ -140,34 +146,86 @@ interface KeepAliveOptions {
 	 * @default 3 * keepAliveInterval
 	 */
 	backendUnreachableTimeout?: number | undefined;
+	/**
+	 * Make a new connection by itself when the connection is lost (e.g. the network changed from Wi-Fi to mobile data).
+	 * When `false`, the session ends with `connectionFailed` instead.
+	 * @default true
+	 */
+	reconnect?: boolean | undefined;
+	/**
+	 * Milliseconds the connection may stay `disconnected` before making a new one.
+	 * A short loss can recover by itself within this.
+	 * @default 3_000
+	 */
+	reconnectDelay?: number | undefined;
+	/**
+	 * Milliseconds to keep trying to make a new connection, after which the session ends with `connectionFailed`
+	 * @default 30_000
+	 */
+	reconnectTimeout?: number | undefined;
 }
+
+const DEFAULT_RECONNECT_DELAY = 3_000;
+const DEFAULT_RECONNECT_TIMEOUT = 30_000;
+/** Milliseconds to wait before each retry of reconnecting (the last one repeats) */
+const RECONNECT_BACKOFF = [1_000, 2_000, 4_000, 8_000];
 
 /**
  * A session is used once: it starts with `start()` and ends with `stop()` or by itself (see {@link SessionEndReason}).
  * When it ends, it releases everything it holds (the connection, timers, the input device, ...),
  * so start a new session to go on: nothing of the old one is carried over.
+ *
+ * While it lasts, it gets over a lost connection by making a new one (see {@link SessionOptions.reconnect}).
+ * The session on the backend is then replaced with a new one: {@link mogomogoSessionId} changes.
  */
 abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
-	readonly #keepAlive: () => Promise<KeepAliveResult>;
+	readonly #keepAlive: (request: { mogomogoSessionId: string }) => Promise<KeepAliveResult>;
+	readonly #stopOnBackend: (request: { mogomogoSessionId: string }) => Promise<void>;
 	readonly #backendUnreachableTimeout: number;
+	readonly #reconnect: boolean;
+	readonly #reconnectDelay: number;
+	readonly #reconnectTimeout: number;
+	#mogomogoSessionId: string;
 	#timer: ReturnType<typeof setInterval> | null = null;
 	#tappersCount = 0;
 	#ended = false;
 	#backendReachable = true;
 	/** `Date.now()` when the backend last answered a keep-alive */
 	#lastReachedAt = Date.now();
+	#reconnecting = false;
+	#disconnectedTimer: ReturnType<typeof setTimeout> | null = null;
+	#unwatchConnection: () => void = () => {};
+	/** Wakes up a reconnection waiting for its next try */
+	#wake: () => void = () => {};
 
 	constructor({
+		mogomogoSessionId,
 		keepAlive,
+		stop,
 		keepAliveInterval = DEFAULT_KEEP_ALIVE_INTERVAL,
 		backendUnreachableTimeout = keepAliveInterval * 3,
+		reconnect = true,
+		reconnectDelay = DEFAULT_RECONNECT_DELAY,
+		reconnectTimeout = DEFAULT_RECONNECT_TIMEOUT,
 	}: {
-		keepAlive: () => Promise<KeepAliveResult>;
-	} & KeepAliveOptions) {
+		mogomogoSessionId: string;
+		keepAlive: (request: { mogomogoSessionId: string }) => Promise<KeepAliveResult>;
+		stop: (request: { mogomogoSessionId: string }) => Promise<void>;
+	} & SessionOptions) {
 		super();
+		this.#mogomogoSessionId = mogomogoSessionId;
 		this.#keepAlive = keepAlive;
+		this.#stopOnBackend = stop;
 		this.#backendUnreachableTimeout = backendUnreachableTimeout;
+		this.#reconnect = reconnect;
+		this.#reconnectDelay = reconnectDelay;
+		this.#reconnectTimeout = reconnectTimeout;
 		this.#timer = setInterval(() => void this.refresh(), keepAliveInterval);
+	}
+
+	/** The ID of the session on the backend. It changes when a new connection is made. */
+	get mogomogoSessionId(): string {
+		return this.#mogomogoSessionId;
 	}
 
 	/** The number of active tappers (including yourself when tapping) */
@@ -185,29 +243,37 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		return this.#backendReachable;
 	}
 
+	/** Whether it is making a new connection now */
+	get reconnecting(): boolean {
+		return this.#reconnecting;
+	}
+
 	/**
 	 * Keep the session alive now and update {@link tappersCount}. Called periodically by itself.
 	 * Never rejects: a failure is retried on the next tick, and ends the session when it goes on too long.
 	 */
 	async refresh(): Promise<void> {
 		if (this.#ended) return;
+		const mogomogoSessionId = this.#mogomogoSessionId;
 		let result: KeepAliveResult;
 		try {
-			result = await TransportError.call("keepAlive", this.#keepAlive);
+			result = await TransportError.call("keepAlive", () => this.#keepAlive({ mogomogoSessionId }));
 		} catch (error) {
-			if (this.#ended) return;
+			if (this.#ended || mogomogoSessionId !== this.#mogomogoSessionId) return;
 			this.#setBackendReachable(false, error as TransportError);
 			if (Date.now() - this.#lastReachedAt >= this.#backendUnreachableTimeout)
 				await this.endQuietly("backendUnreachable", error as TransportError);
 			return;
 		}
-		if (this.#ended) return;
 		this.#lastReachedAt = Date.now();
 		this.#setBackendReachable(true);
+		// The answer about a session already replaced by a new connection
+		if (this.#ended || mogomogoSessionId !== this.#mogomogoSessionId) return;
 		if (!result.isActive) {
-			await this.endQuietly(result.reason === "replaced" ? "replaced" : "sessionLost");
+			await this.backendSaysGone(result.reason === "replaced" ? "replaced" : "sessionLost");
 			return;
 		}
+		this.backendSaysActive();
 		if (result.tappersCount !== this.#tappersCount) {
 			this.#tappersCount = result.tappersCount;
 			this.emit("tappersCount", result.tappersCount);
@@ -219,6 +285,152 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		this.#backendReachable = reachable;
 		this.emit("backendReachable", reachable, error);
 	}
+
+	/**
+	 * Use the session made on the backend for a new connection, and stop the previous one there (best effort).
+	 * @throws `AbortError` When the session has ended meanwhile (the new one is stopped)
+	 */
+	protected adoptSession(mogomogoSessionId: string): void {
+		const previous = this.#mogomogoSessionId;
+		if (this.#ended) {
+			void this.#stopOnBackend({ mogomogoSessionId }).catch(() => {});
+			throw abortError();
+		}
+		if (previous === mogomogoSessionId) return;
+		this.#mogomogoSessionId = mogomogoSessionId;
+		void this.#stopOnBackend({ mogomogoSessionId: previous }).catch(() => {});
+	}
+
+	/** Follow the state of the (new) connection, to make a new one when it is lost */
+	protected watchConnection(peerConnection: RTCPeerConnection): void {
+		this.#unwatchConnection();
+		const clearDisconnectedTimer = () => {
+			if (this.#disconnectedTimer !== null) clearTimeout(this.#disconnectedTimer);
+			this.#disconnectedTimer = null;
+		};
+		const lost = new WebRtcError("Peer connection lost", { reason: "connectionFailed" });
+		const onChange = () => {
+			if (this.#ended || this.#reconnecting) return;
+			switch (peerConnection.connectionState) {
+				case "connected":
+					clearDisconnectedTimer();
+					break;
+				case "disconnected":
+					this.#disconnectedTimer ??= setTimeout(() => {
+						this.#disconnectedTimer = null;
+						void this.reconnectOrEnd(lost);
+					}, this.#reconnectDelay);
+					break;
+				case "failed":
+					clearDisconnectedTimer();
+					void this.reconnectOrEnd(
+						new WebRtcError("Peer connection failed", { reason: "connectionFailed" }),
+					);
+					break;
+			}
+		};
+		peerConnection.addEventListener("connectionstatechange", onChange);
+		this.#unwatchConnection = () => {
+			peerConnection.removeEventListener("connectionstatechange", onChange);
+			clearDisconnectedTimer();
+		};
+	}
+
+	/** A keep-alive says the session is active */
+	protected backendSaysActive(): void {}
+
+	/** The backend says the session is gone (by a keep-alive). It ends by default. */
+	protected async backendSaysGone(reason: "sessionLost" | "replaced"): Promise<void> {
+		await this.endQuietly(reason);
+	}
+
+	/** Whether it makes a new connection by itself ({@link SessionOptions.reconnect}) */
+	protected get reconnectEnabled(): boolean {
+		return this.#reconnect;
+	}
+
+	/**
+	 * Make a new connection, retrying until {@link SessionOptions.reconnectTimeout}.
+	 * Ends the session when the backend says there is nothing to connect to any more, or when it times out.
+	 */
+	protected async reconnectOrEnd(cause: MogomogoError): Promise<void> {
+		if (this.#ended || this.#reconnecting) return;
+		if (!this.#reconnect) {
+			await this.endQuietly("connectionFailed", cause);
+			return;
+		}
+		this.#reconnecting = true;
+		this.emit("reconnecting");
+		const deadline = Date.now() + this.#reconnectTimeout;
+		let lastError: MogomogoError = cause;
+		for (let attempt = 0; ; attempt++) {
+			if (attempt > 0)
+				await this.#waitForRetry(
+					RECONNECT_BACKOFF[Math.min(attempt, RECONNECT_BACKOFF.length) - 1]!,
+				);
+			if (this.#ended) return;
+			try {
+				await this.replaceConnection();
+			} catch (error) {
+				if (this.#ended) return;
+				if (!isMogomogoError(error)) {
+					// A bug: give up rather than retrying it
+					this.#reconnecting = false;
+					await this.endQuietly("connectionFailed", lastError);
+					throw error;
+				}
+				lastError = error;
+				const gone = await this.#whyGone();
+				if (this.#ended) return;
+				if (gone !== null || Date.now() >= deadline) {
+					this.#reconnecting = false;
+					if (gone !== null) await this.endQuietly(gone);
+					else await this.endQuietly("connectionFailed", lastError);
+					return;
+				}
+				continue;
+			}
+			this.#reconnecting = false;
+			if (this.#ended) return;
+			this.emit("reconnected");
+			void this.refresh();
+			return;
+		}
+	}
+
+	/** Whether the backend says the session is gone (`null`: it is not, or the backend cannot be asked now) */
+	async #whyGone(): Promise<"sessionLost" | "replaced" | null> {
+		const mogomogoSessionId = this.#mogomogoSessionId;
+		try {
+			const result = await this.#keepAlive({ mogomogoSessionId });
+			if (result.isActive) return null;
+			return result.reason === "replaced" ? "replaced" : "sessionLost";
+		} catch {
+			return null;
+		}
+	}
+
+	/** Wait for the next try, or less when the browser gets back online or the session ends */
+	#waitForRetry(ms: number): Promise<void> {
+		return new Promise((resolve) => {
+			const done = () => {
+				clearTimeout(timer);
+				globalThis.removeEventListener?.("online", done);
+				this.#wake = () => {};
+				resolve();
+			};
+			const timer = setTimeout(done, ms);
+			globalThis.addEventListener?.("online", done);
+			this.#wake = done;
+		});
+	}
+
+	/**
+	 * Make a new connection and switch to it. Call {@link adoptSession} with the ID of the new session on the backend
+	 * as soon as it is known, and {@link watchConnection} with the new connection.
+	 * Close what was made when it fails.
+	 */
+	protected abstract replaceConnection(): Promise<void>;
 
 	/**
 	 * Stop the session
@@ -235,8 +447,16 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		this.#ended = true;
 		if (this.#timer !== null) clearInterval(this.#timer);
 		this.#timer = null;
+		this.#unwatchConnection();
+		this.#wake();
 		try {
-			await this.close(reason);
+			try {
+				// What is in the browser first, so that nothing is left even when the backend cannot be reached
+				this.close(reason);
+			} finally {
+				const mogomogoSessionId = this.#mogomogoSessionId;
+				await TransportError.call("stop", () => this.#stopOnBackend({ mogomogoSessionId }));
+			}
 		} finally {
 			this.emit("end", reason, error);
 			this.removeAllListeners();
@@ -251,14 +471,11 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		await this.end(reason, error).catch(() => {});
 	}
 
-	/**
-	 * Release everything of the session. Release what is in the browser first and tell the backend last,
-	 * so that nothing is left even when the backend cannot be reached.
-	 */
-	protected abstract close(reason: SessionEndReason): Promise<void>;
+	/** Release everything of the session in the browser. The session on the backend is stopped after this. */
+	protected abstract close(reason: SessionEndReason): void;
 }
 
-export interface MutteringSessionOptions extends KeepAliveOptions {
+export interface MutteringSessionOptions extends SessionOptions {
 	transport: MutteringTransport;
 	/**
 	 * How the audio is captured and encoded
@@ -316,12 +533,14 @@ export interface MutteringSessionEvents extends SessionEvents {
 }
 
 export class MutteringSession extends Session<MutteringSessionEvents> {
-	readonly #mutterer: Mutterer;
+	#mutterer: Mutterer;
+	readonly #transport: MutteringTransport;
 	readonly #profile: AudioProfile;
 	readonly #mediaDevices: MediaDevices | undefined;
 	readonly #ownsStream: boolean;
 	readonly #createAudioContext: (() => AudioContext) | undefined;
-	readonly mogomogoSessionId: string;
+	readonly #rtcConfiguration: RTCConfiguration;
+	readonly #connectionTimeout: number | undefined;
 	/** `Date.now()` when muttering started */
 	readonly startedAt: number = Date.now();
 	/** The requested input device which was not available, when it fell back to the default device */
@@ -334,36 +553,38 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 	#routing: ChannelRouting;
 	/** Serializes the changes of the input and the channel mode */
 	#change: Promise<unknown> = Promise.resolve();
-	/** Unsubscribes from the input and the connection */
-	readonly #unsubscribers = new Set<() => void>();
 	#unwatchInput: () => void = () => {};
 
-	private constructor(opts: {
-		mutterer: Mutterer;
-		transport: MutteringTransport;
-		profile: AudioProfile;
-		mediaDevices: MediaDevices | undefined;
-		ownsStream: boolean;
-		mogomogoSessionId: string;
-		deviceId: string | undefined;
-		keepAliveInterval: number | undefined;
-		backendUnreachableTimeout: number | undefined;
-		input: MediaStream;
-		routing: ChannelRouting;
-		createAudioContext: (() => AudioContext) | undefined;
-		unavailableDeviceId: string | undefined;
-		reminderInterval: number | undefined;
-	}) {
+	private constructor(
+		opts: {
+			mutterer: Mutterer;
+			transport: MutteringTransport;
+			profile: AudioProfile;
+			mediaDevices: MediaDevices | undefined;
+			ownsStream: boolean;
+			mogomogoSessionId: string;
+			deviceId: string | undefined;
+			input: MediaStream;
+			routing: ChannelRouting;
+			createAudioContext: (() => AudioContext) | undefined;
+			unavailableDeviceId: string | undefined;
+			reminderInterval: number | undefined;
+			rtcConfiguration: RTCConfiguration;
+			connectionTimeout: number | undefined;
+		} & SessionOptions,
+	) {
 		super({
-			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
-			keepAliveInterval: opts.keepAliveInterval,
-			backendUnreachableTimeout: opts.backendUnreachableTimeout,
+			...opts,
+			keepAlive: (request) => opts.transport.keepAlive(request),
+			stop: (request) => opts.transport.stop(request),
 		});
 		this.#mutterer = opts.mutterer;
+		this.#transport = opts.transport;
 		this.#profile = opts.profile;
 		this.#mediaDevices = opts.mediaDevices;
 		this.#ownsStream = opts.ownsStream;
-		this.mogomogoSessionId = opts.mogomogoSessionId;
+		this.#rtcConfiguration = opts.rtcConfiguration;
+		this.#connectionTimeout = opts.connectionTimeout;
 		this.#deviceId = opts.deviceId;
 		this.#input = opts.input;
 		this.#routing = opts.routing;
@@ -371,16 +592,7 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		this.unavailableDeviceId = opts.unavailableDeviceId;
 		this.setReminderInterval(opts.reminderInterval);
 		this.#watchInput(opts.input);
-
-		this.#unsubscribers.add(
-			this.#mutterer.onConnectionStateChange((state) => {
-				if (state === "failed")
-					void this.endQuietly(
-						"connectionFailed",
-						new WebRtcError("Peer connection failed", { reason: "connectionFailed" }),
-					);
-			}),
-		);
+		this.watchConnection(this.#mutterer.peerConnection);
 	}
 
 	/** Emit `inputEnded` when a track of the input ends by itself (`stop()` does not fire `ended`) */
@@ -419,6 +631,9 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		connectionTimeout,
 		keepAliveInterval,
 		backendUnreachableTimeout,
+		reconnect,
+		reconnectDelay,
+		reconnectTimeout,
 		signal,
 		mediaDevices,
 	}: MutteringSessionOptions): Promise<MutteringSession> {
@@ -458,10 +673,8 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 						mogomogoSessionId = response.mogomogoSessionId;
 						return { sessionDescription: response.sessionDescription };
 					},
-					stopMuttering: async (request) => {
-						if (mogomogoSessionId !== undefined)
-							await transport.stop({ mogomogoSessionId, ...request });
-					},
+					// The session stops it on the backend by itself
+					stopMuttering: async () => {},
 				},
 			});
 		} catch (error) {
@@ -483,11 +696,16 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 			deviceId: givenStream ? undefined : deviceId,
 			keepAliveInterval,
 			backendUnreachableTimeout,
+			reconnect,
+			reconnectDelay,
+			reconnectTimeout,
 			input,
 			routing,
 			createAudioContext,
 			unavailableDeviceId,
 			reminderInterval,
+			rtcConfiguration,
+			connectionTimeout,
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
@@ -633,17 +851,43 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 		return result;
 	}
 
-	protected async close(): Promise<void> {
+	protected close(): void {
 		this.setReminderInterval(undefined);
 		this.#unwatchInput();
-		for (const unsubscribe of this.#unsubscribers) unsubscribe();
-		this.#unsubscribers.clear();
-		// Closes the connection at once, then tells the backend (awaited last)
-		const stopping = this.#mutterer.stop({ stopTracks: false });
+		this.#mutterer.close({ stopTracks: false });
 		// Not waiting for a change in progress (it may wait for a permission prompt): it gives up by itself
-		await this.#routing.close();
+		void this.#routing.close();
 		if (this.#ownsStream) for (const track of this.#input.getTracks()) track.stop();
-		await stopping;
+	}
+
+	/** Publish the same stream on a new connection, replacing the session on the backend */
+	protected async replaceConnection(): Promise<void> {
+		await this.#serialize(async () => {
+			this.#throwIfEnded();
+			const mutterer = await Mutterer.start({
+				stream: this.#routing.stream,
+				profile: this.#profile,
+				rtcConfiguration: this.#rtcConfiguration,
+				connectionTimeout: this.#connectionTimeout,
+				signaling: {
+					startMuttering: async (request) => {
+						const response = await this.#transport.start(request);
+						// Adopted at once, so that keep-alives go to the new one even if connecting fails
+						this.adoptSession(response.mogomogoSessionId);
+						return { sessionDescription: response.sessionDescription };
+					},
+					stopMuttering: async () => {},
+				},
+			});
+			if (this.ended) {
+				mutterer.close({ stopTracks: false });
+				throw abortError();
+			}
+			const previous = this.#mutterer;
+			this.#mutterer = mutterer;
+			previous.close({ stopTracks: false });
+			this.watchConnection(mutterer.peerConnection);
+		});
 	}
 }
 
@@ -655,7 +899,7 @@ interface TappingSessionEvents extends SessionEvents {
 	playbackBlocked: [blocked: boolean];
 }
 
-export interface TappingSessionOptions extends KeepAliveOptions {
+export interface TappingSessionOptions extends SessionOptions {
 	transport: TappingTransport;
 	/**
 	 * Opus parameters put in our answer
@@ -683,37 +927,62 @@ export interface TappingSessionOptions extends KeepAliveOptions {
  * session.on("playbackBlocked", (blocked) => showPlayButton(blocked));
  * session.volume = 0.5;
  */
-export class TappingSession extends Session<TappingSessionEvents> {
-	readonly #tapper: Tapper;
-	readonly #mediaElement: HTMLMediaElement;
-	readonly mogomogoSessionId: string;
-	#playbackBlocked = false;
-	readonly #unsubscribeConnectionState: () => void;
+/** Pull the tracks on a new connection, telling the ID of the session on the backend as soon as it is known */
+const startTapper = (
+	transport: TappingTransport,
+	opts: Pick<
+		TapperOptions,
+		"opus" | "rtcConfiguration" | "jitterBufferTarget" | "connectionTimeout"
+	>,
+	onSession: (mogomogoSessionId: string) => void,
+): Promise<Tapper> => {
+	let mogomogoSessionId: string | undefined;
+	return Tapper.start({
+		...opts,
+		signaling: {
+			startTapping: async () => {
+				const { mogomogoSessionId: id, ...response } = await transport.start();
+				mogomogoSessionId = id;
+				onSession(id);
+				return response;
+			},
+			renegotiate: async ({ sessionDescription }) => {
+				await transport.renegotiate({ mogomogoSessionId: mogomogoSessionId!, sessionDescription });
+			},
+			// The session stops it on the backend by itself
+			stopTapping: async () => {},
+		},
+	});
+};
 
-	private constructor(opts: {
-		tapper: Tapper;
-		mediaElement: HTMLMediaElement;
-		mogomogoSessionId: string;
-		transport: TappingTransport;
-		keepAliveInterval: number | undefined;
-		backendUnreachableTimeout: number | undefined;
-	}) {
+export class TappingSession extends Session<TappingSessionEvents> {
+	#tapper: Tapper;
+	readonly #mediaElement: HTMLMediaElement;
+	readonly #transport: TappingTransport;
+	readonly #tapperOptions: Parameters<typeof startTapper>[1];
+	#playbackBlocked = false;
+	/** Tapped again because the mutterer had gone, and no keep-alive has said it is active since */
+	#tappedAgain = false;
+
+	private constructor(
+		opts: {
+			tapper: Tapper;
+			mediaElement: HTMLMediaElement;
+			mogomogoSessionId: string;
+			transport: TappingTransport;
+			tapperOptions: Parameters<typeof startTapper>[1];
+		} & SessionOptions,
+	) {
 		super({
-			keepAlive: () => opts.transport.keepAlive({ mogomogoSessionId: opts.mogomogoSessionId }),
-			keepAliveInterval: opts.keepAliveInterval,
-			backendUnreachableTimeout: opts.backendUnreachableTimeout,
+			...opts,
+			keepAlive: (request) => opts.transport.keepAlive(request),
+			stop: (request) => opts.transport.stop(request),
 		});
 		this.#tapper = opts.tapper;
 		this.#mediaElement = opts.mediaElement;
-		this.mogomogoSessionId = opts.mogomogoSessionId;
-
-		this.#unsubscribeConnectionState = this.#tapper.onConnectionStateChange((state) => {
-			if (state === "failed")
-				void this.endQuietly(
-					"connectionFailed",
-					new WebRtcError("Peer connection failed", { reason: "connectionFailed" }),
-				);
-		});
+		this.#transport = opts.transport;
+		this.#tapperOptions = opts.tapperOptions;
+		this.watchConnection(this.#tapper.peerConnection);
 	}
 
 	/**
@@ -734,34 +1003,18 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		connectionTimeout,
 		keepAliveInterval,
 		backendUnreachableTimeout,
+		reconnect,
+		reconnectDelay,
+		reconnectTimeout,
 		signal,
 	}: TappingSessionOptions): Promise<TappingSession> {
 		signal?.throwIfAborted();
+		const tapperOptions = { opus, rtcConfiguration, jitterBufferTarget, connectionTimeout };
 		let mogomogoSessionId: string | undefined;
 		let tapper: Tapper;
 		try {
-			tapper = await Tapper.start({
-				opus,
-				rtcConfiguration,
-				jitterBufferTarget,
-				connectionTimeout,
-				signaling: {
-					startTapping: async () => {
-						const { mogomogoSessionId: id, ...response } = await transport.start();
-						mogomogoSessionId = id;
-						return response;
-					},
-					renegotiate: async ({ sessionDescription }) => {
-						await transport.renegotiate({
-							mogomogoSessionId: mogomogoSessionId!,
-							sessionDescription,
-						});
-					},
-					stopTapping: async (request) => {
-						if (mogomogoSessionId !== undefined)
-							await transport.stop({ mogomogoSessionId, ...request });
-					},
-				},
+			tapper = await startTapper(transport, tapperOptions, (id) => {
+				mogomogoSessionId = id;
 			});
 		} catch (error) {
 			// Best effort: otherwise the backend times it out
@@ -779,8 +1032,12 @@ export class TappingSession extends Session<TappingSessionEvents> {
 			mediaElement,
 			mogomogoSessionId: mogomogoSessionId!,
 			transport,
+			tapperOptions,
 			keepAliveInterval,
 			backendUnreachableTimeout,
+			reconnect,
+			reconnectDelay,
+			reconnectTimeout,
 		});
 		if (signal?.aborted) {
 			await session.stop().catch(() => {});
@@ -837,11 +1094,46 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		return !blocked;
 	}
 
-	protected async close(): Promise<void> {
-		this.#unsubscribeConnectionState();
+	/**
+	 * The mutterer has gone. It may have started again (e.g. in another tab): try tapping once more,
+	 * which taps the new one when the transport taps a mogomogo by its key, and ends when there is nothing to tap.
+	 */
+	protected async backendSaysGone(reason: "sessionLost" | "replaced"): Promise<void> {
+		// Once only: the new one being gone too means that it has really gone
+		if (!this.reconnectEnabled || this.#tappedAgain) {
+			await this.endQuietly(reason);
+			return;
+		}
+		this.#tappedAgain = true;
+		await this.reconnectOrEnd(
+			new WebRtcError("The mutterer has gone", { reason: "connectionFailed" }),
+		);
+	}
+
+	protected backendSaysActive(): void {
+		this.#tappedAgain = false;
+	}
+
+	protected close(): void {
 		this.#mediaElement.pause();
 		this.#mediaElement.srcObject = null;
-		// Closes the connection at once, then tells the backend
-		await this.#tapper.stop();
+		this.#tapper.close();
+	}
+
+	/** Pull the tracks again on a new connection, replacing the session on the backend */
+	protected async replaceConnection(): Promise<void> {
+		const tapper = await startTapper(this.#transport, this.#tapperOptions, (id) =>
+			this.adoptSession(id),
+		);
+		if (this.ended) {
+			tapper.close();
+			throw abortError();
+		}
+		const previous = this.#tapper;
+		this.#tapper = tapper;
+		this.#mediaElement.srcObject = tapper.stream;
+		previous.close();
+		this.watchConnection(tapper.peerConnection);
+		await this.resume();
 	}
 }

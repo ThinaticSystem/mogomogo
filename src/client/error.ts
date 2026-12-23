@@ -1,4 +1,4 @@
-import { MogomogoError } from "../error.ts";
+import { hasMogomogoErrorCode, isMogomogoError, MogomogoError } from "../error.ts";
 import { messageOf } from "../util/wrap.ts";
 
 /**
@@ -32,7 +32,7 @@ export class WebRtcError extends MogomogoError {
 		try {
 			return await process();
 		} catch (thrown) {
-			if (thrown instanceof MogomogoError) throw thrown;
+			if (isMogomogoError(thrown)) throw thrown;
 			throw new WebRtcError(`${step} failed: ${messageOf(thrown)}`, {
 				reason: "negotiationFailed",
 				cause: thrown,
@@ -98,7 +98,7 @@ export class MediaInputError extends MogomogoError {
 		thrown: unknown,
 		reason: MediaInputErrorReason = reasonOfMediaError(thrown),
 	): MediaInputError {
-		if (thrown instanceof MediaInputError) return thrown;
+		if (isMediaInputError(thrown)) return thrown;
 		return new MediaInputError(`Audio input failed: ${messageOf(thrown)}`, {
 			reason,
 			cause: thrown,
@@ -135,7 +135,7 @@ export class TransportError extends MogomogoError {
 		try {
 			return await process();
 		} catch (thrown) {
-			if (thrown instanceof TransportError) throw thrown;
+			if (isTransportError(thrown)) throw thrown;
 			throw new TransportError(`Transport failed in ${operation}: ${messageOf(thrown)}`, {
 				operation,
 				cause: thrown,
@@ -152,3 +152,25 @@ export class TransportError extends MogomogoError {
 		this.operation = operation;
 	}
 }
+
+/**
+ * Any error the client of Mogomogo throws (or passes to `end` and `backendReachable`).
+ * Narrow it by switching on `code`, then on `reason` or `operation`.
+ */
+export type MogomogoClientError = WebRtcError | MediaInputError | TransportError;
+
+/** Whether {@link thrown} is a {@link WebRtcError} */
+export const isWebRtcError = (thrown: unknown): thrown is WebRtcError =>
+	hasMogomogoErrorCode(thrown, "WEB_RTC_ERROR");
+
+/** Whether {@link thrown} is a {@link MediaInputError} */
+export const isMediaInputError = (thrown: unknown): thrown is MediaInputError =>
+	hasMogomogoErrorCode(thrown, "MEDIA_INPUT_ERROR");
+
+/** Whether {@link thrown} is a {@link TransportError} */
+export const isTransportError = (thrown: unknown): thrown is TransportError =>
+	hasMogomogoErrorCode(thrown, "TRANSPORT_ERROR");
+
+/** Whether {@link thrown} is any {@link MogomogoClientError} */
+export const isMogomogoClientError = (thrown: unknown): thrown is MogomogoClientError =>
+	isWebRtcError(thrown) || isMediaInputError(thrown) || isTransportError(thrown);

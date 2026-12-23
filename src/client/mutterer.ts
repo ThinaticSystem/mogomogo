@@ -207,10 +207,19 @@ export class Mutterer {
 	 */
 	async stop({ stopTracks = true }: { stopTracks?: boolean } = {}): Promise<void> {
 		if (this.#stopped) return;
-		this.#stopped = true;
+		this.close({ stopTracks });
+		await TransportError.call("stop", () => this.#signaling.stopMuttering({}));
+	}
 
+	/**
+	 * Close the connection without telling the backend
+	 * (e.g. the session on the backend is stopped or replaced by other means)
+	 * @param opts.stopTracks Whether to stop the tracks of the stream as well
+	 */
+	close({ stopTracks = true }: { stopTracks?: boolean } = {}): void {
+		if (this.#stopped) return;
+		this.#stopped = true;
 		this.#peerConnection.close();
 		if (stopTracks) for (const track of this.#stream.getTracks()) track.stop();
-		await TransportError.call("stop", () => this.#signaling.stopMuttering({}));
 	}
 }

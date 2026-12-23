@@ -1,4 +1,5 @@
-import type { MogomogoError } from "../error.ts";
+import type { ErrorDetailsOf } from "./error-details.ts";
+import type { MogomogoServerError } from "./error-union.ts";
 import type {
 	MogomogoSessionId,
 	MuttererSession,
@@ -15,9 +16,17 @@ import type {
 } from "./web-rtc-server-provider/interface.ts";
 
 import { messageOf, wrapAsyncMethods } from "../util/wrap.ts";
-import { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
-import { StorageProviderError } from "./storage-provider/interface.ts";
-import { WebRtcServerProviderError } from "./web-rtc-server-provider/interface.ts";
+import { isMogomogoServerError } from "./error-union.ts";
+import {
+	isMogomogoSessionNotFoundError,
+	MogomogoNotFoundError,
+	MogomogoSessionNotFoundError,
+} from "./error.ts";
+import { isStorageProviderError, StorageProviderError } from "./storage-provider/interface.ts";
+import {
+	isWebRtcServerProviderError,
+	WebRtcServerProviderError,
+} from "./web-rtc-server-provider/interface.ts";
 
 const WEB_RTC_SERVER_OPERATIONS = [
 	"createSession",
@@ -63,7 +72,7 @@ export interface MogomogoConfig {
 	 * after the session had already been forgotten. Log it.
 	 * @default () => {}
 	 */
-	reportError?: (error: MogomogoError) => void;
+	reportError?: (error: MogomogoServerError) => void;
 }
 
 /**
@@ -84,7 +93,11 @@ export interface MogomogoConfig {
  * both of which tell the failed method of the adapter in `operation` and keep the original error in `cause`.
  * When a method fails halfway, it undoes what it has done as far as it can, so that the caller can simply try again.
  */
-export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
+export class Mogomogo<
+	TConfig extends MogomogoConfig = MogomogoConfig,
+	TWebRtcServerProvider extends WebRtcServerProvider = WebRtcServerProvider,
+	TStorageProvider extends StorageProvider = StorageProvider,
+> {
 	readonly #webRtcServerProvider: WebRtcServerProvider;
 	readonly #storageProvider: StorageProvider;
 	readonly #config: Required<MogomogoConfig>;
@@ -101,8 +114,8 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		storageProvider,
 		config,
 	}: {
-		webRtcServerProvider: WebRtcServerProvider;
-		storageProvider: StorageProvider;
+		webRtcServerProvider: TWebRtcServerProvider;
+		storageProvider: TStorageProvider;
 		config?: TConfig;
 	}) {
 		// Whatever the adapters throw becomes an error of Mogomogo telling which method failed
@@ -110,7 +123,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			webRtcServerProvider,
 			WEB_RTC_SERVER_OPERATIONS,
 			(operation, thrown) =>
-				thrown instanceof WebRtcServerProviderError
+				isWebRtcServerProviderError(thrown)
 					? thrown
 					: new WebRtcServerProviderError(
 							`WebRTC server failed in ${operation}: ${messageOf(thrown)}`,
@@ -121,7 +134,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			storageProvider,
 			STORAGE_OPERATIONS,
 			(operation, thrown) =>
-				thrown instanceof StorageProviderError
+				isStorageProviderError(thrown)
 					? thrown
 					: new StorageProviderError(`Storage failed in ${operation}: ${messageOf(thrown)}`, {
 							operation,
@@ -133,6 +146,32 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			...config,
 		};
 	}
+
+	// #region Telling the errors apart, typed by the providers given
+
+	/**
+	 * Whether {@link thrown} is a {@link WebRtcServerProviderError},
+	 * with `details` typed by the WebRTC server provider given to this (e.g. `status` of Cloudflare Realtime)
+	 */
+	isWebRtcServerProviderError(
+		thrown: unknown,
+	): thrown is WebRtcServerProviderError<ErrorDetailsOf<TWebRtcServerProvider>> {
+		return isWebRtcServerProviderError(thrown);
+	}
+
+	/** Whether {@link thrown} is a {@link StorageProviderError}, with `details` typed by the storage provider given to this */
+	isStorageProviderError(
+		thrown: unknown,
+	): thrown is StorageProviderError<ErrorDetailsOf<TStorageProvider>> {
+		return isStorageProviderError(thrown);
+	}
+
+	/** Whether {@link thrown} is any error of this, with `details` typed by the providers given to this */
+	isMogomogoServerError(thrown: unknown): thrown is MogomogoServerErrorOf<this> {
+		return isMogomogoServerError(thrown);
+	}
+
+	// #endregion
 
 	/**
 	 * @returns The given data when `debugMode` is `true`, otherwise an empty object
@@ -176,7 +215,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		try {
 			await this.#webRtcServerProvider.closeTrack(opts);
 		} catch (error) {
-			if (!(error instanceof WebRtcServerProviderError)) throw error;
+			if (!isWebRtcServerProviderError(error)) throw error;
 			this.#config.reportError(error);
 		}
 	}
@@ -348,7 +387,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 			session = await this.#loadActiveMuttererSession(mogomogoSessionId);
 		} catch (error) {
 			if (
-				error instanceof MogomogoSessionNotFoundError &&
+				isMogomogoSessionNotFoundError(error) &&
 				mogomogoKey !== undefined &&
 				(await this.#isTakenOver(mogomogoKey, mogomogoSessionId))
 			)
@@ -586,7 +625,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 				muttererMogomogoSessionId: record.muttererMogomogoSessionId,
 			});
 		} catch (error) {
-			if (error instanceof MogomogoSessionNotFoundError)
+			if (isMogomogoSessionNotFoundError(error))
 				throw new MogomogoNotFoundError(mogomogoKey, { cause: error });
 			throw error;
 		}
@@ -605,7 +644,7 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		try {
 			await this.stopMuttering({ mogomogoSessionId });
 		} catch (error) {
-			if (!(error instanceof MogomogoSessionNotFoundError)) throw error;
+			if (!isMogomogoSessionNotFoundError(error)) throw error;
 		}
 	}
 
@@ -642,3 +681,13 @@ export class Mogomogo<TConfig extends MogomogoConfig = MogomogoConfig> {
 		return { closedMogomogoKeys };
 	}
 }
+
+/**
+ * Any error the given {@link Mogomogo} throws, with `details` typed by its providers
+ * @example
+ * type Error = MogomogoServerErrorOf<typeof mogomogo>;
+ */
+export type MogomogoServerErrorOf<TMogomogo> =
+	TMogomogo extends Mogomogo<MogomogoConfig, infer TWebRtcServerProvider, infer TStorageProvider>
+		? MogomogoServerError<ErrorDetailsOf<TWebRtcServerProvider>, ErrorDetailsOf<TStorageProvider>>
+		: MogomogoServerError;

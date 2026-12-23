@@ -105,9 +105,13 @@ suite("MutteringSession", () => {
 		expect(session.ended).toBe(true);
 	});
 
-	test("ends when the connection fails", async ({ expect }) => {
+	test("ends when the connection fails, if told not to reconnect", async ({ expect }) => {
 		const { transport } = mutteringTransport();
-		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			reconnect: false,
+		});
 		const ended = new Promise((resolve) => session.on("end", resolve));
 		(session.peerConnection as unknown as FakePeerConnection).setConnectionState("failed");
 		expect(await ended).toBe("connectionFailed");
@@ -544,5 +548,194 @@ suite("failures", () => {
 		);
 		expect(error).toBeInstanceOf(TransportError);
 		expect(error).toMatchObject({ operation: "start", cause });
+	});
+});
+
+suite("reconnection", () => {
+	const mediaElement = () => new FakeMediaElement() as unknown as HTMLMediaElement;
+	const pcOf = (session: { peerConnection: RTCPeerConnection }) =>
+		session.peerConnection as unknown as FakePeerConnection;
+	/** A new ID on the backend for each start, as a real backend gives */
+	const numbered = (
+		transport: { start: { mockImplementation: (implementation: never) => unknown } },
+		make: (id: string, request: never) => unknown,
+	) => {
+		let n = 0;
+		transport.start.mockImplementation((async (request: never) =>
+			make(`session-${++n}`, request)) as never);
+	};
+
+	test("makes a new connection when it fails, replacing the session on the backend", async ({
+		expect,
+	}) => {
+		const { transport } = mutteringTransport();
+		numbered(transport, (id: string, request: { sessionDescription: { sdp: string } }) => ({
+			mogomogoSessionId: id,
+			sessionDescription: {
+				type: "answer",
+				sdp: request.sessionDescription.sdp,
+			},
+		}));
+		const session = await MutteringSession.start({
+			transport,
+			mediaDevices: fakeMediaDevices(),
+			createAudioContext: () => new FakeAudioContext() as unknown as AudioContext,
+		});
+		const events: string[] = [];
+		session.on("reconnecting", () => events.push("reconnecting"));
+		session.on("reconnected", () => events.push("reconnected"));
+		session.on("end", (reason) => events.push(`end:${reason}`));
+		const first = pcOf(session);
+		const [track] = session.stream.getAudioTracks() as unknown as FakeMediaStreamTrack[];
+		expect(session.mogomogoSessionId).toBe("session-1");
+
+		first.setConnectionState("failed");
+		await vi.waitFor(() => expect(events).toEqual(["reconnecting", "reconnected"]));
+
+		expect(session.mogomogoSessionId).toBe("session-2");
+		expect(pcOf(session)).not.toBe(first);
+		expect(first.connectionState).toBe("closed");
+		expect(track!.stopped).toBe(false);
+		expect(transport.stop).toHaveBeenCalledWith({ mogomogoSessionId: "session-1" });
+
+		// Keeps working on the new connection
+		await session.setChannelMode("left");
+		expect(session.channelMode).toBe("left");
+		await session.stop();
+		expect(transport.stop).toHaveBeenLastCalledWith({ mogomogoSessionId: "session-2" });
+		expect(track!.stopped).toBe(true);
+	});
+
+	test("waits a little while disconnected, as it may recover by itself", async ({ expect }) => {
+		vi.useFakeTimers();
+		try {
+			const { transport } = mutteringTransport();
+			const session = await MutteringSession.start({
+				transport,
+				mediaDevices: fakeMediaDevices(),
+				reconnectDelay: 3_000,
+				keepAliveInterval: 3_600_000,
+			});
+			const reconnecting = vi.fn();
+			session.on("reconnecting", reconnecting);
+			const pc = pcOf(session);
+
+			pc.setConnectionState("disconnected");
+			await vi.advanceTimersByTimeAsync(2_000);
+			pc.setConnectionState("connected");
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(reconnecting).not.toHaveBeenCalled();
+
+			pc.setConnectionState("disconnected");
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(reconnecting).toHaveBeenCalledOnce();
+			await session.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("retries while it cannot reach the backend, and gives up after a while", async ({
+		expect,
+	}) => {
+		vi.useFakeTimers();
+		try {
+			const { transport } = tappingTransport();
+			const session = await TappingSession.start({
+				transport,
+				createMediaElement: mediaElement,
+				keepAliveInterval: 3_600_000,
+				reconnectTimeout: 10_000,
+			});
+			const ended: unknown[][] = [];
+			session.on("end", (...args) => ended.push(args));
+			const offline = new TypeError("Failed to fetch");
+			transport.start.mockRejectedValue(offline);
+			transport.keepAlive.mockRejectedValue(offline);
+
+			pcOf(session).setConnectionState("failed");
+			await vi.advanceTimersByTimeAsync(8_000);
+			// 1 + retries after 1, 2 and 4 seconds
+			expect(transport.start).toHaveBeenCalledTimes(1 + 4);
+			expect(ended).toEqual([]);
+
+			await vi.advanceTimersByTimeAsync(8_000);
+			expect(ended).toHaveLength(1);
+			expect(ended[0]![0]).toBe("connectionFailed");
+			expect(ended[0]![1]).toMatchObject({ code: "TRANSPORT_ERROR", operation: "start" });
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("comes back as soon as it can reach the backend again", async ({ expect }) => {
+		vi.useFakeTimers();
+		try {
+			const { transport } = tappingTransport();
+			numbered(transport, (id: string) => ({
+				mogomogoSessionId: id,
+				tracks: [{ mid: "0" }],
+				requiresImmediateRenegotiation: true,
+				sessionDescription: { type: "offer", sdp: "v=0\r\n" },
+			}));
+			const session = await TappingSession.start({
+				transport,
+				createMediaElement: mediaElement,
+				keepAliveInterval: 3_600_000,
+			});
+			const element = session.mediaElement as unknown as FakeMediaElement;
+			const firstStream = session.stream;
+			const reconnected = vi.fn();
+			session.on("reconnected", reconnected);
+			const offline = new TypeError("Failed to fetch");
+			transport.start.mockRejectedValueOnce(offline).mockRejectedValueOnce(offline);
+			transport.keepAlive.mockRejectedValue(offline);
+
+			pcOf(session).setConnectionState("failed");
+			await vi.advanceTimersByTimeAsync(3_100);
+			expect(reconnected).toHaveBeenCalledOnce();
+			expect(session.mogomogoSessionId).toBe("session-2");
+			expect(session.stream).not.toBe(firstStream);
+			expect(element.srcObject).toBe(session.stream);
+			// The failed tries made no session on the backend, and the first one is stopped
+			expect(transport.stop).toHaveBeenCalledWith({ mogomogoSessionId: "session-1" });
+			await session.stop();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("ends instead when the backend says there is nothing to tap any more", async ({
+		expect,
+	}) => {
+		const { transport } = tappingTransport();
+		const session = await TappingSession.start({ transport, createMediaElement: mediaElement });
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		transport.start.mockRejectedValue({ code: "NOT_MOGOMOGOING" });
+		transport.keepAlive.mockResolvedValue({ isActive: false });
+
+		pcOf(session).setConnectionState("failed");
+		expect(await ended).toBe("sessionLost");
+		expect(transport.start).toHaveBeenCalledTimes(2);
+	});
+
+	test("taps again when the mutterer has started again elsewhere", async ({ expect }) => {
+		const { transport } = tappingTransport();
+		numbered(transport, (id: string) => ({
+			mogomogoSessionId: id,
+			tracks: [{ mid: "0" }],
+			requiresImmediateRenegotiation: true,
+			sessionDescription: { type: "offer", sdp: "v=0\r\n" },
+		}));
+		const session = await TappingSession.start({ transport, createMediaElement: mediaElement });
+		const events: string[] = [];
+		session.on("reconnected", () => events.push("reconnected"));
+		session.on("end", (reason) => events.push(`end:${reason}`));
+
+		transport.keepAlive.mockResolvedValueOnce({ isActive: false });
+		await session.refresh();
+		await vi.waitFor(() => expect(events).toEqual(["reconnected"]));
+		expect(session.mogomogoSessionId).toBe("session-2");
+		await session.stop();
 	});
 });

@@ -119,18 +119,43 @@ tapping.on("playbackBlocked", (blocked) => showPlayButton(blocked)); // then `ta
 
 ### Errors and ends
 
-Every error Mogomogo expects is a `MogomogoError`, with `code` to switch on and the underlying error in `cause`.
+Every error Mogomogo expects is a `MogomogoError`, with `code` and the underlying error in `cause`.
 Bugs and misuse (e.g. a `TypeError`) are not wrapped, and an abort rejects with the `AbortError` of the signal.
 
-| Class                                                               | `code`                          | Thrown when                                                                                                        |
-| ------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `MogomogoSessionNotFoundError`                                      | `SESSION_NOT_FOUND`             | The session has gone. `reason: "replaced"` when another mutterer took over its mogomogo                            |
-| `MogomogoNotFoundError`                                             | `MOGOMOGO_NOT_FOUND`            | Nobody mutters in the mogomogo                                                                                     |
-| `WebRtcServerProviderError` (`CfRealtimeWebRtcServerProviderError`) | `WEB_RTC_SERVER_PROVIDER_ERROR` | The WebRTC server failed. `operation` tells the failed method (Cloudflare: also `status` and `errorCode`)          |
-| `StorageProviderError`                                              | `STORAGE_PROVIDER_ERROR`        | The storage failed. `operation` tells the failed method                                                            |
-| `WebRtcError`                                                       | `WEB_RTC_ERROR`                 | The connection in the browser failed. `reason`: `connectionTimedOut`, `trackNotReceived`, `negotiationFailed`, ... |
-| `MediaInputError`                                                   | `MEDIA_INPUT_ERROR`             | The input device cannot be used. `reason`: `notAllowed`, `notFound`, `notReadable`, `notSupported`, ...            |
-| `TransportError`                                                    | `TRANSPORT_ERROR`               | Your transport rejected. `operation` tells which, and `cause` is your own error                                    |
+Tell them apart with the `is...Error()` functions rather than `instanceof`: they look at `code`,
+so they keep working when two copies of Mogomogo are bundled or the classes are reorganized.
+`MogomogoServerError` / `MogomogoClientError` are unions which `switch (error.code)` narrows.
+
+```ts
+// On the server, the methods of the instance type `details` by the providers given to it
+if (mogomogo.isWebRtcServerProviderError(error)) {
+	logger.error(error.operation, error.details?.status); // `details` of Cloudflare Realtime here
+}
+
+// In the browser
+session.on("end", (reason, error) => {
+	if (isWebRtcError(error) && error.reason === "connectionTimedOut") showFirewallHint();
+});
+```
+
+An adapter tells the type of its `details` with `ERROR_DETAILS`:
+
+```ts
+class MyProvider implements WebRtcServerProvider<{ retryAfter: number }> {
+	declare readonly [ERROR_DETAILS]?: { retryAfter: number };
+	// throw new WebRtcServerProviderError(message, { operation, details: { retryAfter } })
+}
+```
+
+| Class                                                               | `code`                          | Thrown when                                                                                                                          |
+| ------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `MogomogoSessionNotFoundError`                                      | `SESSION_NOT_FOUND`             | The session has gone. `reason: "replaced"` when another mutterer took over its mogomogo                                              |
+| `MogomogoNotFoundError`                                             | `MOGOMOGO_NOT_FOUND`            | Nobody mutters in the mogomogo                                                                                                       |
+| `WebRtcServerProviderError` (`CfRealtimeWebRtcServerProviderError`) | `WEB_RTC_SERVER_PROVIDER_ERROR` | The WebRTC server failed. `operation` tells the failed method, `details` what the provider tells (Cloudflare: `status`, `errorCode`) |
+| `StorageProviderError`                                              | `STORAGE_PROVIDER_ERROR`        | The storage failed. `operation` tells the failed method                                                                              |
+| `WebRtcError`                                                       | `WEB_RTC_ERROR`                 | The connection in the browser failed. `reason`: `connectionTimedOut`, `trackNotReceived`, `negotiationFailed`, ...                   |
+| `MediaInputError`                                                   | `MEDIA_INPUT_ERROR`             | The input device cannot be used. `reason`: `notAllowed`, `notFound`, `notReadable`, `notSupported`, ...                              |
+| `TransportError`                                                    | `TRANSPORT_ERROR`               | Your transport rejected. `operation` tells which, and `cause` is your own error                                                      |
 
 Whatever a provider throws becomes `WebRtcServerProviderError` / `StorageProviderError`, so a provider does not have to wrap its errors.
 When a method fails halfway, it undoes what it did as far as it can (e.g. closes the tracks it made), so that the caller can simply try again.
@@ -139,6 +164,14 @@ are passed to `config.reportError` for logging.
 
 A session in the browser is used once. It ends with one of these reasons, releasing everything it holds
 (the connection, timers, the input device) before `end` is emitted. To go on, start a new session.
+
+While it lasts, a session gets over a lost connection (e.g. the network changed from Wi-Fi to mobile data) by itself:
+it makes a new connection after the connection stays `disconnected` for `reconnectDelay` (3 seconds) or `failed`,
+retrying until `reconnectTimeout` (30 seconds, sooner when the browser gets back online).
+The session on the backend is replaced through `transport.start`, so `mogomogoSessionId` changes,
+and a tapper whose `keepAlive` says that the mutterer has gone taps once more through `transport.start`,
+which follows the mutterer when your transport taps a mogomogo by its key (and ends with `sessionLost` otherwise).
+It emits `reconnecting` and `reconnected`. `reconnect: false` turns it off.
 
 | `end` reason         | When                                                                                     |
 | -------------------- | ---------------------------------------------------------------------------------------- |

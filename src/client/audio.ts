@@ -1,6 +1,6 @@
 import type { OpusParameters } from "./sdp.ts";
 
-import { MediaInputError } from "./error.ts";
+import { isMediaInputError, MediaInputError } from "./error.ts";
 
 /** How the audio is captured, encoded and sent */
 export interface AudioProfile {
@@ -130,7 +130,7 @@ export const isAudioInputPermitted = (devices: readonly MediaDeviceInfo[]): bool
  * (as opposed to the permission being denied)
  */
 export const isDeviceUnavailableError = (error: unknown): boolean =>
-	error instanceof MediaInputError
+	isMediaInputError(error)
 		? error.reason === "notFound"
 		: error instanceof Error &&
 			(error.name === "OverconstrainedError" || error.name === "NotFoundError");

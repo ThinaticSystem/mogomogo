@@ -1,4 +1,4 @@
-import { MogomogoError } from "../../../../../error.ts";
+import { hasMogomogoErrorCode, MogomogoError } from "../../../../../error.ts";
 
 export interface CommonOpts {
 	/**
@@ -43,7 +43,7 @@ export class CfRealtimeApiError extends MogomogoError {
 		try {
 			return await process();
 		} catch (thrown) {
-			if (thrown instanceof CfRealtimeApiError) throw thrown;
+			if (isCfRealtimeApiError(thrown)) throw thrown;
 			throw new CfRealtimeApiError(
 				`Request to Cloudflare Realtime failed: ${thrown instanceof Error ? thrown.message : String(thrown)}`,
 				{ cause: thrown },
@@ -65,6 +65,10 @@ export class CfRealtimeApiError extends MogomogoError {
 		this.responseBody = responseBody;
 	}
 }
+
+/** Whether {@link thrown} is a {@link CfRealtimeApiError} */
+export const isCfRealtimeApiError = (thrown: unknown): thrown is CfRealtimeApiError =>
+	hasMogomogoErrorCode(thrown, "CF_REALTIME_API_ERROR");
 
 const MAX_RESPONSE_BODY_LENGTH = 1_000;
 

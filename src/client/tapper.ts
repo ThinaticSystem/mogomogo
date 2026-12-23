@@ -174,9 +174,17 @@ export class Tapper {
 	 */
 	async stop(): Promise<void> {
 		if (this.#stopped) return;
-		this.#stopped = true;
-
-		this.#peerConnection.close();
+		this.close();
 		await TransportError.call("stop", () => this.#signaling.stopTapping({}));
+	}
+
+	/**
+	 * Close the connection without telling the backend
+	 * (e.g. the session on the backend is stopped or replaced by other means)
+	 */
+	close(): void {
+		if (this.#stopped) return;
+		this.#stopped = true;
+		this.#peerConnection.close();
 	}
 }

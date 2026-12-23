@@ -1,4 +1,4 @@
-import { MogomogoError } from "../error.ts";
+import { hasMogomogoErrorCode, MogomogoError } from "../error.ts";
 
 /**
  * Why a session was not found
@@ -44,3 +44,12 @@ export class MogomogoNotFoundError extends MogomogoError {
 		this.mogomogoKey = mogomogoKey;
 	}
 }
+
+/** Whether {@link thrown} is a {@link MogomogoSessionNotFoundError} */
+export const isMogomogoSessionNotFoundError = (
+	thrown: unknown,
+): thrown is MogomogoSessionNotFoundError => hasMogomogoErrorCode(thrown, "SESSION_NOT_FOUND");
+
+/** Whether {@link thrown} is a {@link MogomogoNotFoundError} */
+export const isMogomogoNotFoundError = (thrown: unknown): thrown is MogomogoNotFoundError =>
+	hasMogomogoErrorCode(thrown, "MOGOMOGO_NOT_FOUND");

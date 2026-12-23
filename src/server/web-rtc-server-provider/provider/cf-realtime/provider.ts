@@ -1,7 +1,9 @@
 import type { SessionDescription, SessionDescriptionSdp } from "../../../types.ts";
 import type { WebRtcServerProvider } from "../../interface.ts";
 import type { CommonOpts } from "./api-client/common.ts";
+import type { CfRealtimeErrorDetails } from "./error.ts";
 
+import { ERROR_DETAILS } from "../../../error-details.ts";
 import { closeTrack } from "./api-client/client/close-track.ts";
 import { createSession } from "./api-client/client/create-session.ts";
 import { createTrack } from "./api-client/client/create-track.ts";
@@ -24,7 +26,9 @@ export interface CfRealtimeWebRtcServerProviderConfig {
 }
 
 /** {@link WebRtcServerProvider} for Cloudflare Realtime SFU */
-export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider {
+export class CfRealtimeWebRtcServerProvider implements WebRtcServerProvider<CfRealtimeErrorDetails> {
+	declare readonly [ERROR_DETAILS]?: CfRealtimeErrorDetails;
+
 	readonly #apiToken: string;
 	readonly #appId: string;
 	readonly #opts: CommonOpts;
