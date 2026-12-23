@@ -1072,6 +1072,10 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		return this.#mediaElement;
 	}
 
+	/**
+	 * The volume of the playback, 0 to 1.
+	 * Some browsers ignore it and leave the volume to the device (iOS): see {@link isVolumeAdjustable}.
+	 */
 	get volume(): number {
 		return this.#mediaElement.volume;
 	}
@@ -1147,3 +1151,18 @@ export class TappingSession extends Session<TappingSessionEvents> {
 		await this.resume();
 	}
 }
+
+let volumeAdjustable: boolean | undefined;
+
+/**
+ * Whether the browser lets a page change the volume of a media element ({@link TappingSession.volume}).
+ * iOS does not: the volume is always that of the device, and `volume` always reads 1.
+ */
+export const isVolumeAdjustable = (): boolean => {
+	if (volumeAdjustable === undefined) {
+		const probe = document.createElement("audio");
+		probe.volume = 0.5;
+		volumeAdjustable = probe.volume !== 1;
+	}
+	return volumeAdjustable;
+};

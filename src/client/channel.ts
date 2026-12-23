@@ -50,6 +50,7 @@ export const routeChannels = async (
 	}: RouteChannelsOptions = {},
 ): Promise<ChannelRouting> => {
 	const [track] = input.getAudioTracks();
+	// Some browsers (Safari) do not tell the channel count. It is taken as 2 then, and a mono input is upmixed below
 	const inputChannelCount = track?.getSettings().channelCount ?? 2;
 	if (!track || mode === "stereo" || inputChannelCount < 2) {
 		return { stream: input, mode, inputChannelCount, close: async () => {} };
@@ -87,10 +88,17 @@ const connect = async (
 	if (mode === "mono") {
 		source.connect(destination);
 	} else {
+		// A splitter takes its input channels as they are ("discrete"), so the R of a mono input would be silent.
+		// Upmix to stereo first ("speakers" copies mono to L and R), for an input whose channel count was not told
+		const upmix = context.createGain();
+		upmix.channelCount = 2;
+		upmix.channelCountMode = "explicit";
+		upmix.channelInterpretation = "speakers";
 		const splitter = context.createChannelSplitter(2);
-		source.connect(splitter);
+		source.connect(upmix);
+		upmix.connect(splitter);
 		splitter.connect(destination, mode === "left" ? 0 : 1);
-		nodes.push(splitter);
+		nodes.push(upmix, splitter);
 	}
 	await context.resume().catch(() => {});
 

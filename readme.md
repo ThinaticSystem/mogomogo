@@ -115,6 +115,8 @@ tapping.volume = 0.5;
 tapping.on("playbackBlocked", (blocked) => showPlayButton(blocked)); // then `tapping.resume()` on a click
 ```
 
+`volume` has no effect on iOS, which leaves the volume to the device. `isVolumeAdjustable()` tells whether it works, so that a volume control can be hidden there.
+
 `routeChannels(stream, mode)` is the channel picking on its own, for a stream you publish yourself.
 
 `Mutterer` / `Tapper` are the lower-level building blocks (a peer connection each, without keep-alive or playback).

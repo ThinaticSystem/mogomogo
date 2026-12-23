@@ -173,6 +173,9 @@ export class FakeAudioContext {
 	createChannelSplitter() {
 		return this.#node("splitter");
 	}
+	createGain() {
+		return this.#node("gain");
+	}
 	async resume() {
 		this.state = "running";
 	}

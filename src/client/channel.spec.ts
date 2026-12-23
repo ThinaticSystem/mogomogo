@@ -65,12 +65,25 @@ suite("routeChannels", () => {
 		const result = await routing;
 		const [context] = contexts;
 		const source = context!.nodes.find((node) => node.type === "source")!;
+		const upmix = context!.nodes.find((node) => node.type === "gain")!;
 		const splitter = context!.nodes.find((node) => node.type === "splitter")!;
 		const destination = context!.nodes.find((node) => node.type === "destination")!;
 
-		expect(source.connections).toEqual([{ to: splitter, output: 0 }]);
+		expect(source.connections).toEqual([{ to: upmix, output: 0 }]);
+		expect(upmix.connections).toEqual([{ to: splitter, output: 0 }]);
 		expect(splitter.connections).toEqual([{ to: destination, output }]);
 		expect(result.stream).toBe(destination.stream);
+	});
+
+	// Safari does not tell the channel count: a mono input must not leave R silent
+	test("upmixes the input to stereo before picking a channel", async ({ expect }) => {
+		const { contexts, routing } = route(2, "right");
+		await routing;
+		const upmix = contexts[0]!.nodes.find((node) => node.type === "gain")!;
+
+		expect(upmix.channelCount).toBe(2);
+		expect(upmix.channelCountMode).toBe("explicit");
+		expect(upmix.channelInterpretation).toBe("speakers");
 	});
 
 	test("releases the audio processing but leaves the input", async ({ expect }) => {

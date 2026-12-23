@@ -14,7 +14,7 @@ import { FakeMediaStream, FakeMediaStreamTrack } from "../util/test/fake-webrtc.
 import { getAudioStream, isAudioInputPermitted, listAudioInputDevices } from "./audio.ts";
 import { AUDIO_PROFILES } from "./audio.ts";
 import { MediaInputError, TransportError, WebRtcError } from "./error.ts";
-import { MutteringSession, TappingSession } from "./session.ts";
+import { isVolumeAdjustable, MutteringSession, TappingSession } from "./session.ts";
 
 beforeAll(() => {
 	installFakeWebRtc();
@@ -758,5 +758,19 @@ suite("reconnection", () => {
 		await session.refresh();
 		expect(await ended).toBe("rejected");
 		expect(transport.start).toHaveBeenCalledTimes(1);
+	});
+});
+
+suite("isVolumeAdjustable", () => {
+	test("is false when the browser keeps the volume at 1 (iOS)", ({ expect }) => {
+		// iOS ignores a volume set by the page, and reads it as 1
+		const element = { volume: 1 };
+		Object.defineProperty(element, "volume", { get: () => 1, set: () => {} });
+		vi.stubGlobal("document", { createElement: () => element });
+		try {
+			expect(isVolumeAdjustable()).toBe(false);
+		} finally {
+			vi.unstubAllGlobals();
+		}
 	});
 });

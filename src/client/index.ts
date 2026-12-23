@@ -47,5 +47,5 @@ export {
 export { Mutterer } from "./mutterer.ts";
 export { DEFAULT_RTC_CONFIGURATION } from "./peer.ts";
 export { applyOpusParameters } from "./sdp.ts";
-export { MutteringSession, TappingSession } from "./session.ts";
+export { isVolumeAdjustable, MutteringSession, TappingSession } from "./session.ts";
 export { Tapper } from "./tapper.ts";
