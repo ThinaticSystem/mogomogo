@@ -29,6 +29,21 @@ export const wrapAsyncMethods = <T extends object, K extends keyof T & string>(
 	return wrapped;
 };
 
-/** The message of whatever was thrown */
-export const messageOf = (thrown: unknown): string =>
-	thrown instanceof Error ? thrown.message : String(thrown);
+/**
+ * The message of whatever was thrown.
+ * An object which is not an `Error` (e.g. an error of an API) is told by its `code` and `message`, if any.
+ */
+export const messageOf = (thrown: unknown): string => {
+	if (thrown instanceof Error) return thrown.message;
+	if (typeof thrown === "object" && thrown !== null) {
+		const { code, message } = thrown as { code?: unknown; message?: unknown };
+		const parts = [code, message].filter((part) => typeof part === "string");
+		if (parts.length > 0) return parts.join(": ");
+		try {
+			return JSON.stringify(thrown);
+		} catch {
+			// Fall through
+		}
+	}
+	return String(thrown);
+};

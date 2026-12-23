@@ -116,8 +116,9 @@ interface SessionEvents {
 	/**
 	 * Whether the backend answers keep-alives: `false` when one fails, `true` when one succeeds again.
 	 * The session ends with `backendUnreachable` when it stays `false` for `backendUnreachableTimeout`.
+	 * @param error The failure of the keep-alive, when `false`
 	 */
-	backendReachable: [reachable: boolean];
+	backendReachable: [reachable: boolean, error: TransportError | undefined];
 	/**
 	 * The session ended. Emitted once, after everything of the session has been released.
 	 * The listeners are removed after this: start a new session to go on.
@@ -195,7 +196,7 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 			result = await TransportError.call("keepAlive", this.#keepAlive);
 		} catch (error) {
 			if (this.#ended) return;
-			this.#setBackendReachable(false);
+			this.#setBackendReachable(false, error as TransportError);
 			if (Date.now() - this.#lastReachedAt >= this.#backendUnreachableTimeout)
 				await this.endQuietly("backendUnreachable", error as TransportError);
 			return;
@@ -213,10 +214,10 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		}
 	}
 
-	#setBackendReachable(reachable: boolean): void {
+	#setBackendReachable(reachable: boolean, error?: TransportError): void {
 		if (reachable === this.#backendReachable) return;
 		this.#backendReachable = reachable;
-		this.emit("backendReachable", reachable);
+		this.emit("backendReachable", reachable, error);
 	}
 
 	/**
