@@ -180,6 +180,7 @@ It emits `reconnecting` and `reconnected`. `reconnect: false` turns it off.
 | `stopped`            | `stop()` was called                                                                      |
 | `sessionLost`        | The backend says the session has gone (`keepAlive` resolved `{ isActive: false }`)       |
 | `replaced`           | The backend says another session took over (`{ isActive: false, reason: "replaced" }`)   |
+| `rejected`           | The backend refuses to keep the session (`{ isActive: false, reason: "rejected" }`)      |
 | `backendUnreachable` | Keep-alives kept failing for `backendUnreachableTimeout` (the error is the 2nd argument) |
 | `connectionFailed`   | The WebRTC connection failed (the error is the 2nd argument)                             |
 

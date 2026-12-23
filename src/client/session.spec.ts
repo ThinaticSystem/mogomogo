@@ -398,6 +398,16 @@ suite("failures", () => {
 		expect(await ended).toBe("replaced");
 	});
 
+	test("ends as rejected when the backend refuses to keep it", async ({ expect }) => {
+		const { transport } = mutteringTransport();
+		const session = await MutteringSession.start({ transport, mediaDevices: fakeMediaDevices() });
+		const ended = new Promise((resolve) => session.on("end", resolve));
+		transport.keepAlive.mockResolvedValueOnce({ isActive: false, reason: "rejected" });
+		await session.refresh();
+		expect(await ended).toBe("rejected");
+		expect(transport.start).toHaveBeenCalledTimes(1);
+	});
+
 	test("tells when the input device ends by itself, and follows the switched one", async ({
 		expect,
 	}) => {
@@ -737,5 +747,16 @@ suite("reconnection", () => {
 		await vi.waitFor(() => expect(events).toEqual(["reconnected"]));
 		expect(session.mogomogoSessionId).toBe("session-2");
 		await session.stop();
+	});
+
+	test("does not tap again when the backend refuses to keep it", async ({ expect }) => {
+		const { transport } = tappingTransport();
+		const session = await TappingSession.start({ transport, createMediaElement: mediaElement });
+		const ended = new Promise((resolve) => session.on("end", resolve));
+
+		transport.keepAlive.mockResolvedValueOnce({ isActive: false, reason: "rejected" });
+		await session.refresh();
+		expect(await ended).toBe("rejected");
+		expect(transport.start).toHaveBeenCalledTimes(1);
 	});
 });

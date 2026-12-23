@@ -39,7 +39,8 @@ export interface MutteringTransport {
 	 * `Mogomogo#keepMutteringAlive()`
 	 *
 	 * Resolve `{ isActive: false }` when the backend says the session is gone (`MogomogoSessionNotFoundError`),
-	 * with `reason: "replaced"` when its `reason` is `replaced`.
+	 * with `reason: "replaced"` when its `reason` is `replaced`,
+	 * and `{ isActive: false, reason: "rejected" }` when the backend refuses to keep it (e.g. the user is no longer allowed).
 	 * Reject on other errors such as network errors: they are retried.
 	 */
 	keepAlive(request: { mogomogoSessionId: string }): Promise<KeepAliveResult>;
@@ -75,7 +76,8 @@ export interface TappingTransport {
 	 * `Mogomogo#keepTappingAlive()`
 	 *
 	 * Resolve `{ isActive: false }` when the tapper session is gone (`MogomogoSessionNotFoundError`)
-	 * or the mutterer is no longer active (`isMuttererActive: false`).
+	 * or the mutterer is no longer active (`isMuttererActive: false`),
+	 * and `{ isActive: false, reason: "rejected" }` when the backend refuses to keep it (e.g. the user is no longer allowed).
 	 * Reject on other errors such as network errors: they are retried.
 	 */
 	keepAlive(request: { mogomogoSessionId: string }): Promise<KeepAliveResult>;
@@ -92,6 +94,7 @@ export interface TappingTransport {
  * - `stopped`: `stop()` was called
  * - `sessionLost`: the backend says the session is gone (timed out, stopped elsewhere, the mutterer stopped, ...)
  * - `replaced`: the backend says another session has taken over (e.g. the user started muttering again in another tab)
+ * - `rejected`: the backend refuses to keep the session (e.g. the user is no longer allowed to use it)
  * - `backendUnreachable`: keep-alives kept failing for `backendUnreachableTimeout` (e.g. the network is down),
  *   after which the backend must have timed the session out
  * - `connectionFailed`: the WebRTC connection failed
@@ -100,16 +103,23 @@ export type SessionEndReason =
 	| "stopped"
 	| "sessionLost"
 	| "replaced"
+	| "rejected"
 	| "backendUnreachable"
 	| "connectionFailed";
+
+/** Why the backend says a session is gone */
+type BackendGoneReason = "sessionLost" | "replaced" | "rejected";
 
 /** What the transport resolves for a keep-alive */
 export type KeepAliveResult =
 	| { isActive: true; tappersCount: number }
 	| {
 			isActive: false;
-			/** `replaced` when another session has taken over. Omit it otherwise. */
-			reason?: "replaced" | undefined;
+			/**
+			 * `replaced` when another session has taken over, `rejected` when the backend refuses to keep the session.
+			 * Omit it when the session is just gone.
+			 */
+			reason?: "replaced" | "rejected" | undefined;
 	  };
 
 interface SessionEvents {
@@ -270,7 +280,7 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 		// The answer about a session already replaced by a new connection
 		if (this.#ended || mogomogoSessionId !== this.#mogomogoSessionId) return;
 		if (!result.isActive) {
-			await this.backendSaysGone(result.reason === "replaced" ? "replaced" : "sessionLost");
+			await this.backendSaysGone(result.reason ?? "sessionLost");
 			return;
 		}
 		this.backendSaysActive();
@@ -340,7 +350,7 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 	protected backendSaysActive(): void {}
 
 	/** The backend says the session is gone (by a keep-alive). It ends by default. */
-	protected async backendSaysGone(reason: "sessionLost" | "replaced"): Promise<void> {
+	protected async backendSaysGone(reason: BackendGoneReason): Promise<void> {
 		await this.endQuietly(reason);
 	}
 
@@ -399,12 +409,12 @@ abstract class Session<TEvents extends SessionEvents> extends Emitter<TEvents> {
 	}
 
 	/** Whether the backend says the session is gone (`null`: it is not, or the backend cannot be asked now) */
-	async #whyGone(): Promise<"sessionLost" | "replaced" | null> {
+	async #whyGone(): Promise<BackendGoneReason | null> {
 		const mogomogoSessionId = this.#mogomogoSessionId;
 		try {
 			const result = await this.#keepAlive({ mogomogoSessionId });
 			if (result.isActive) return null;
-			return result.reason === "replaced" ? "replaced" : "sessionLost";
+			return result.reason ?? "sessionLost";
 		} catch {
 			return null;
 		}
@@ -1098,9 +1108,9 @@ export class TappingSession extends Session<TappingSessionEvents> {
 	 * The mutterer has gone. It may have started again (e.g. in another tab): try tapping once more,
 	 * which taps the new one when the transport taps a mogomogo by its key, and ends when there is nothing to tap.
 	 */
-	protected async backendSaysGone(reason: "sessionLost" | "replaced"): Promise<void> {
-		// Once only: the new one being gone too means that it has really gone
-		if (!this.reconnectEnabled || this.#tappedAgain) {
+	protected async backendSaysGone(reason: BackendGoneReason): Promise<void> {
+		// Once only: the new one being gone too means that it has really gone. A rejected tapper must not tap again
+		if (!this.reconnectEnabled || this.#tappedAgain || reason === "rejected") {
 			await this.endQuietly(reason);
 			return;
 		}
