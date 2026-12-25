@@ -805,14 +805,16 @@ export class MutteringSession extends Session<MutteringSessionEvents> {
 	}
 
 	/**
-	 * Change which channels of the input are sent, without interrupting the tappers
-	 * @throws {@link MediaInputError} (`processingFailed`) When Web Audio fails (the current mode stays)
+	 * Change which channels of the input are sent, without interrupting the tappers.
+	 * The sound is crossfaded in a few milliseconds, so that it does not click.
 	 * @throws `AbortError` When the session ends while changing
 	 */
 	async setChannelMode(mode: ChannelMode): Promise<void> {
 		await this.#serialize(async () => {
 			if (mode === this.#routing.mode) return;
-			await this.#replace(this.#input, mode, this.#deviceId);
+			this.#throwIfEnded();
+			// The same stream keeps being sent, crossfaded to the new mode
+			this.#routing.setMode(mode);
 		});
 	}
 

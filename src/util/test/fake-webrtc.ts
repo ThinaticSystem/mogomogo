@@ -130,7 +130,24 @@ export class FakeMediaElement {
 	}
 }
 
+/** Records the scheduled changes instead of changing the value over time */
+export class FakeAudioParam {
+	value = 1;
+	readonly events: { type: string; value?: number; time: number }[] = [];
+	cancelScheduledValues(time: number) {
+		this.events.push({ type: "cancel", time });
+	}
+	setValueAtTime(value: number, time: number) {
+		this.events.push({ type: "set", value, time });
+		this.value = value;
+	}
+	linearRampToValueAtTime(value: number, time: number) {
+		this.events.push({ type: "ramp", value, time });
+	}
+}
+
 export class FakeAudioNode {
+	readonly gain = new FakeAudioParam();
 	readonly connections: { to: FakeAudioNode; output: number }[] = [];
 	disconnected = false;
 	channelCount = 2;
@@ -156,6 +173,7 @@ export class FakeAudioContext {
 	static instances: FakeAudioContext[] = [];
 	readonly nodes: FakeAudioNode[] = [];
 	state = "suspended";
+	currentTime = 0;
 	constructor() {
 		FakeAudioContext.instances.push(this);
 	}
@@ -168,7 +186,7 @@ export class FakeAudioContext {
 		return this.#node("source", stream);
 	}
 	createMediaStreamDestination() {
-		return this.#node("destination", new FakeMediaStream([new FakeMediaStreamTrack(1)]));
+		return this.#node("destination", new FakeMediaStream([new FakeMediaStreamTrack(2)]));
 	}
 	createChannelSplitter() {
 		return this.#node("splitter");
@@ -189,6 +207,7 @@ export const installFakeWebRtc = () => {
 	Object.assign(globalThis, {
 		RTCPeerConnection: FakePeerConnection,
 		MediaStream: FakeMediaStream,
+		AudioContext: FakeAudioContext,
 	});
 };
 

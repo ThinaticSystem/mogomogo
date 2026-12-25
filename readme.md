@@ -94,7 +94,7 @@ muttering.on("end", (reason, error) => render(reason)); // see "Errors and ends"
 muttering.on("backendReachable", (reachable) => renderReachable(reachable)); // keep-alives failing or not
 muttering.on("inputEnded", () => askToSwitchDevice()); // the device was unplugged: silence is sent
 await muttering.switchInputDevice(deviceId);
-await muttering.setChannelMode("left"); // the tappers hear only L from now on
+await muttering.setChannelMode("left"); // the tappers hear only L from now on (crossfaded in 15 ms, so that it does not click)
 muttering.inputChannelCount; // 1 for a mono microphone, which sends the same sound in every mode
 muttering.setReminderInterval(undefined); // no more reminders
 
@@ -117,7 +117,7 @@ tapping.on("playbackBlocked", (blocked) => showPlayButton(blocked)); // then `ta
 
 `volume` has no effect on iOS, which leaves the volume to the device. `isVolumeAdjustable()` tells whether it works, so that a volume control can be hidden there.
 
-`routeChannels(stream, mode)` is the channel picking on its own, for a stream you publish yourself.
+`routeChannels(stream, mode)` is the channel picking on its own, for a stream you publish yourself. `routing.setMode(mode)` changes the mode on the same stream with a crossfade (`crossfadeDuration`, 15 ms by default). A stereo input goes through Web Audio in every mode for that, and the routed stream has two channels.
 
 `Mutterer` / `Tapper` are the lower-level building blocks (a peer connection each, without keep-alive or playback).
 

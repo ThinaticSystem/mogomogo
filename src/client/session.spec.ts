@@ -145,23 +145,23 @@ suite("MutteringSession", () => {
 		expect(sender().track).toBe(left);
 		expect(contexts).toHaveLength(1);
 
+		// The same track keeps being sent: the change is a crossfade inside the audio processing
 		await session.setChannelMode("stereo");
 		expect(session.channelMode).toBe("stereo");
-		expect(contexts[0]!.state).toBe("closed");
-		const input = session.stream.getTracks()[0] as unknown as { stopped: boolean };
-		expect(sender().track).toBe(input);
-		expect(input.stopped).toBe(false);
+		expect(sender().track).toBe(left);
+		expect(contexts).toHaveLength(1);
+		expect(contexts[0]!.state).toBe("running");
 
 		// Switching the device keeps the channel mode
 		await session.setChannelMode("right");
 		await session.switchInputDevice("mic");
 		expect(session.channelMode).toBe("right");
-		expect(input.stopped).toBe(true);
-		expect(contexts).toHaveLength(3);
-		expect(contexts[1]!.state).toBe("closed");
+		expect(contexts).toHaveLength(2);
+		expect(contexts[0]!.state).toBe("closed");
+		expect(sender().track).not.toBe(left);
 
 		await session.stop();
-		expect(contexts[2]!.state).toBe("closed");
+		expect(contexts[1]!.state).toBe("closed");
 		expect((session.stream.getTracks()[0] as unknown as { stopped: boolean }).stopped).toBe(true);
 	});
 
@@ -414,7 +414,7 @@ suite("failures", () => {
 		const { transport } = mutteringTransport();
 		const session = await MutteringSession.start({
 			transport,
-			mediaDevices: fakeMediaDevices({ devices: ["mic", "usb"] }),
+			mediaDevices: fakeMediaDevices({ devices: ["mic", "usb"], channelCount: 1 }),
 			deviceId: "mic",
 		});
 		const ended: (string | undefined)[] = [];
