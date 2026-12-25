@@ -23,21 +23,22 @@ const joinArgs = (args) =>
 /**
  * @param {string} context
  */
-export const loggerOf = (context) => /** @type {const} */ ({
-	/**
-	 * @param {unknown[]} args
-	 */
-	debug: (...args) => print("debug", `${context}: ${joinArgs(args)}`),
-	/**
-	 * @param {unknown[]} args
-	 */
-	info: (...args) => print("info", `${context}: ${joinArgs(args)}`),
-	/**
-	 * @param {unknown[]} args
-	 */
-	warn: (...args) => print("warn", `${context}: ${joinArgs(args)}`),
-	/**
-	 * @param {unknown[]} args
-	 */
-	error: (...args) => print("error", `${context}: ${joinArgs(args)}`),
-});
+export const loggerOf = (context) =>
+	/** @type {const} */ ({
+		/**
+		 * @param {unknown[]} args
+		 */
+		debug: (...args) => print("debug", `${context}: ${joinArgs(args)}`),
+		/**
+		 * @param {unknown[]} args
+		 */
+		info: (...args) => print("info", `${context}: ${joinArgs(args)}`),
+		/**
+		 * @param {unknown[]} args
+		 */
+		warn: (...args) => print("warn", `${context}: ${joinArgs(args)}`),
+		/**
+		 * @param {unknown[]} args
+		 */
+		error: (...args) => print("error", `${context}: ${joinArgs(args)}`),
+	});

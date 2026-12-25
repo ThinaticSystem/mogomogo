@@ -74,7 +74,7 @@ const emptyTable = <V, K extends keyof V>(keyColumn: K): Db.Api<V, K> => {
 			new Set(
 				map
 					.entries()
-					.filter(([_, v]) => condition(v))
+					.filter(([, v]) => condition(v))
 					.map(([key, found]) => {
 						// NOTE: For performance reasons, use a shared loop with foreach
 						map.set(key, { ...found, ...columns });
@@ -85,7 +85,7 @@ const emptyTable = <V, K extends keyof V>(keyColumn: K): Db.Api<V, K> => {
 			new Set(
 				map
 					.entries()
-					.filter(([_, v]) => condition(v))
+					.filter(([, v]) => condition(v))
 					.map(([key]) => {
 						// NOTE: For performance reasons, use a shared loop with foreach
 						map.delete(key);
