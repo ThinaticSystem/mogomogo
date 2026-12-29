@@ -49,7 +49,9 @@ const STORAGE_OPERATIONS = [
 	"deleteOutdatedTapperSessions",
 	"saveMogomogo",
 	"loadMogomogo",
+	"touchMogomogo",
 	"deleteMogomogo",
+	"deleteMogomogoOfMutterer",
 	"listActiveMogomogos",
 	"listOutdatedMogomogos",
 	"tryLock",
@@ -402,18 +404,8 @@ export class Mogomogo<
 
 		const now = this.#config.now();
 		await this.#storageProvider.touchMuttererSession(mogomogoSessionId, now);
-		if (session.mogomogoKey !== undefined) {
-			const record = await this.#storageProvider.loadMogomogo(session.mogomogoKey);
-			// The mogomogo has been taken over by another mutterer
-			if (record?.muttererMogomogoSessionId !== mogomogoSessionId)
-				throw new MogomogoSessionNotFoundError(mogomogoSessionId, {
-					reason: record ? "replaced" : "notFound",
-				});
-			await this.#storageProvider.saveMogomogo(session.mogomogoKey, {
-				...record,
-				lastActiveAt: now,
-			});
-		}
+		if (session.mogomogoKey !== undefined)
+			await this.#keepMogomogoAlive(session.mogomogoKey, mogomogoSessionId, now);
 
 		return {
 			tappersCount: await this.#storageProvider.countTapperSessions(mogomogoSessionId, {
@@ -505,23 +497,13 @@ export class Mogomogo<
 		/** The mogomogo closed by this, if the session was muttering in a mogomogo */
 		closedMogomogoKey: MogomogoKey | null;
 	}> {
-		const muttererSession = await this.#storageProvider.loadMuttererSession(mogomogoSessionId);
-		if (!muttererSession) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
+		const session = await this.#forgetMutterer(mogomogoSessionId, sessionDescription);
+		if (!session) throw new MogomogoSessionNotFoundError(mogomogoSessionId);
 
-		// Forget the session first: once forgotten, nobody taps it even if closing the tracks fails
-		await this.#storageProvider.deleteMuttererSession(mogomogoSessionId);
-		await this.#closeTracksQuietly({
-			kind: "send",
-			sessionId: muttererSession.webRtcServerSessionId,
-			sessionDescription,
-			tracks: muttererSession.tracks,
-		});
-
-		if (muttererSession.mogomogoKey === undefined) return { closedMogomogoKey: null };
-		const record = await this.#storageProvider.loadMogomogo(muttererSession.mogomogoKey);
-		if (record?.muttererMogomogoSessionId !== mogomogoSessionId) return { closedMogomogoKey: null };
-		await this.#storageProvider.deleteMogomogo(muttererSession.mogomogoKey);
-		return { closedMogomogoKey: muttererSession.mogomogoKey };
+		const { mogomogoKey } = session;
+		if (mogomogoKey === undefined) return { closedMogomogoKey: null };
+		const closed = await this.#deleteMogomogoOfMutterer(mogomogoKey, mogomogoSessionId);
+		return { closedMogomogoKey: closed ? mogomogoKey : null };
 	}
 
 	/**
@@ -570,7 +552,8 @@ export class Mogomogo<
 
 	/**
 	 * Open a mogomogo and start publishing tracks of the browser in it.
-	 * The mutterer already muttering in the mogomogo (e.g. in another tab) is stopped.
+	 * The mutterer already muttering in the mogomogo (e.g. in another tab) is stopped once the new one has started,
+	 * so it goes on muttering when this fails to start.
 	 */
 	async openMogomogo({
 		mogomogoKey,
@@ -582,25 +565,31 @@ export class Mogomogo<
 			tracks: readonly PublishedTrack[];
 		};
 	}) {
-		const previous = await this.#storageProvider.loadMogomogo(mogomogoKey);
-		if (previous) {
-			await this.#forceStopMuttering(previous.muttererMogomogoSessionId);
-		}
-
 		const result = await this.#startMuttering({ fromBrowser, mogomogoKey });
+		const { mogomogoSessionId } = result.session;
 
-		const now = this.#config.now();
-		await this.#storageProvider.saveMogomogo(mogomogoKey, {
-			muttererMogomogoSessionId: result.session.mogomogoSessionId,
-			openedAt: now,
-			lastActiveAt: now,
-		});
+		try {
+			const previous = await this.#storageProvider.loadMogomogo(mogomogoKey);
+			// Its record stays until it is overwritten: should that fail, the clean-up still finds it and tells
+			if (previous) await this.#forgetMutterer(previous.muttererMogomogoSessionId);
+
+			const now = this.#config.now();
+			await this.#storageProvider.saveMogomogo(mogomogoKey, {
+				muttererMogomogoSessionId: mogomogoSessionId,
+				openedAt: now,
+				lastActiveAt: now,
+			});
+		} catch (error) {
+			await this.#forgetMuttererQuietly(mogomogoSessionId);
+			throw error;
+		}
 
 		return result;
 	}
 
 	/**
-	 * Close the mogomogo whoever is muttering in it
+	 * Close the mogomogo whoever is muttering in it.
+	 * One opened again while this is closing the previous one stays open.
 	 * @returns Whether the mogomogo was open
 	 */
 	async closeMogomogo({
@@ -612,8 +601,8 @@ export class Mogomogo<
 		if (!record) return { wasOpen: false };
 
 		const wasOpen = this.#isActive(record);
-		await this.#forceStopMuttering(record.muttererMogomogoSessionId);
-		await this.#storageProvider.deleteMogomogo(mogomogoKey);
+		await this.#forgetMutterer(record.muttererMogomogoSessionId);
+		await this.#deleteMogomogoOfMutterer(mogomogoKey, record.muttererMogomogoSessionId);
 		return { wasOpen };
 	}
 
@@ -665,13 +654,77 @@ export class Mogomogo<
 		return record;
 	}
 
-	/** Stop the mutterer session without renegotiation, ignoring a session already gone */
-	async #forceStopMuttering(mogomogoSessionId: string) {
+	/**
+	 * Forget the mutterer session and close its tracks. Its mogomogo is left to the caller.
+	 * @returns The forgotten session, or `null` when it was gone already
+	 */
+	async #forgetMutterer(
+		mogomogoSessionId: string,
+		sessionDescription?: SessionDescriptionSdp,
+	): Promise<MuttererSession | null> {
+		const session = await this.#storageProvider.loadMuttererSession(mogomogoSessionId);
+		if (!session) return null;
+
+		// Forget the session first: once forgotten, nobody taps it even if closing the tracks fails
+		await this.#storageProvider.deleteMuttererSession(mogomogoSessionId);
+		await this.#closeTracksQuietly({
+			kind: "send",
+			sessionId: session.webRtcServerSessionId,
+			sessionDescription,
+			tracks: session.tracks,
+		});
+		return session;
+	}
+
+	/** {@link Mogomogo.#forgetMutterer} while giving up on an error, which a further failure must not hide */
+	async #forgetMuttererQuietly(mogomogoSessionId: string): Promise<void> {
 		try {
-			await this.stopMuttering({ mogomogoSessionId });
+			await this.#forgetMutterer(mogomogoSessionId);
 		} catch (error) {
-			if (!isMogomogoSessionNotFoundError(error)) throw error;
+			if (!isStorageProviderError(error)) throw error;
+			this.#config.reportError(error);
 		}
+	}
+
+	/** Refresh the record of the mogomogo, without bringing back one which has been deleted meanwhile */
+	async #keepMogomogoAlive(
+		mogomogoKey: MogomogoKey,
+		mogomogoSessionId: string,
+		now: Date,
+	): Promise<void> {
+		const takenOver = (record: MogomogoRecord | null) =>
+			new MogomogoSessionNotFoundError(mogomogoSessionId, {
+				reason: record ? "replaced" : "notFound",
+			});
+
+		if (this.#storageProvider.touchMogomogo) {
+			if (await this.#storageProvider.touchMogomogo(mogomogoKey, mogomogoSessionId, now)) return;
+			throw takenOver(await this.#storageProvider.loadMogomogo(mogomogoKey));
+		}
+
+		const record = await this.#storageProvider.loadMogomogo(mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== mogomogoSessionId) throw takenOver(record);
+		await this.#storageProvider.saveMogomogo(mogomogoKey, { ...record, lastActiveAt: now });
+		// Stopped while being saved: take the record back, so that it does not come back to life
+		if (!(await this.#storageProvider.loadMuttererSession(mogomogoSessionId))) {
+			await this.#deleteMogomogoOfMutterer(mogomogoKey, mogomogoSessionId);
+			throw takenOver(null);
+		}
+	}
+
+	/** @returns Whether the mogomogo was of the mutterer and has been deleted */
+	async #deleteMogomogoOfMutterer(
+		mogomogoKey: MogomogoKey,
+		mogomogoSessionId: string,
+	): Promise<boolean> {
+		if (this.#storageProvider.deleteMogomogoOfMutterer)
+			return this.#storageProvider.deleteMogomogoOfMutterer(mogomogoKey, mogomogoSessionId);
+
+		// NOTE: a mogomogo opened between these two calls is deleted too, which only the optional method prevents
+		const record = await this.#storageProvider.loadMogomogo(mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== mogomogoSessionId) return false;
+		await this.#storageProvider.deleteMogomogo(mogomogoKey);
+		return true;
 	}
 
 	// #endregion
@@ -688,7 +741,16 @@ export class Mogomogo<
 	 * @returns Keys of the mogomogos closed because their mutterer stopped keeping alive
 	 *          (e.g. to tell the users that the mogomogo has been closed)
 	 */
-	async cleanUpOutdatedSessions(): Promise<{ closedMogomogoKeys: MogomogoKey[] }> {
+	async cleanUpOutdatedSessions({
+		limit,
+	}: {
+		/**
+		 * The most tapper sessions forgotten (and their tracks closed) by this call, the longest outdated first.
+		 * The rest is left to the next calls.
+		 * @default all of them
+		 */
+		limit?: number | undefined;
+	} = {}): Promise<{ closedMogomogoKeys: MogomogoKey[] }> {
 		const locked =
 			(await this.#storageProvider.tryLock?.(
 				"cleanUpOutdatedSessions",
@@ -703,7 +765,7 @@ export class Mogomogo<
 		);
 		const [, outdatedTappers] = await Promise.all([
 			this.#storageProvider.deleteOutdatedMuttererSessions(olderThan),
-			this.#storageProvider.deleteOutdatedTapperSessions(olderThan),
+			this.#storageProvider.deleteOutdatedTapperSessions(olderThan, { limit }),
 		]);
 		// A tapper which stopped keeping alive (e.g. one which is not allowed any more, or a broken client)
 		// may still be pulling the tracks: close them, so that only the tappers keeping alive can listen

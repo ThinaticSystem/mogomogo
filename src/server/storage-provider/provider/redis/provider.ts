@@ -64,6 +64,9 @@ type Serialized<T> = {
  * {@link StorageProvider} keeping sessions in Redis
  *
  * Can be shared by multiple processes. Tapper sessions are linked to nobody.
+ *
+ * Another process can come in between two commands, so what is stopped or touched is marked in a key of its own
+ * instead of being decided by a read before the write: no transaction or script is needed of {@link RedisClient}.
  */
 export class RedisStorageProvider implements StorageProvider {
 	readonly #redis: RedisClient;
@@ -118,10 +121,16 @@ export class RedisStorageProvider implements StorageProvider {
 		lastActiveAt: Date,
 	): Promise<void> {
 		const session = await this.loadMuttererSession(mogomogoSessionId);
-		if (session) await this.saveMuttererSession(mogomogoSessionId, { ...session, lastActiveAt });
+		if (!session) return;
+		await this.saveMuttererSession(mogomogoSessionId, { ...session, lastActiveAt });
+		// Deleted while being saved: do not bring it back
+		if ((await this.#redis.get(this.#key("deletedMutterer", mogomogoSessionId))) !== null)
+			await this.#redis.del(this.#key("mutterer", mogomogoSessionId));
 	}
 
 	async deleteMuttererSession(mogomogoSessionId: MogomogoSessionId): Promise<void> {
+		// Marked before being deleted, so that a touch saving it again meanwhile can tell
+		await this.#setJson(this.#key("deletedMutterer", mogomogoSessionId), 1);
 		await this.#redis.del(
 			this.#key("mutterer", mogomogoSessionId),
 			this.#key("tappersOf", mogomogoSessionId),
@@ -199,9 +208,11 @@ export class RedisStorageProvider implements StorageProvider {
 
 	async deleteOutdatedTapperSessions(
 		olderThan: Date,
+		{ limit }: { limit?: number | undefined } = {},
 	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]> {
 		const key = this.#key("tappers");
-		const ids = await this.#redis.zrangebyscore(key, "-inf", `(${olderThan.getTime()}`);
+		const outdated = await this.#redis.zrangebyscore(key, "-inf", `(${olderThan.getTime()}`);
+		const ids = outdated.slice(0, limit);
 		const deleted: { mogomogoSessionId: MogomogoSessionId; session: TapperSession }[] = [];
 		for (const mogomogoSessionId of ids) {
 			const session = await this.loadTapperSession(mogomogoSessionId);
@@ -217,25 +228,72 @@ export class RedisStorageProvider implements StorageProvider {
 
 	// #region Mogomogo
 
+	/** The keys marking what has happened to the record of one mutterer in one mogomogo */
+	#marksOf(mogomogoKey: MogomogoKey, muttererMogomogoSessionId: MogomogoSessionId) {
+		return {
+			deleted: this.#key("deletedMogomogo", muttererMogomogoSessionId, mogomogoKey),
+			lastActiveAt: this.#key("touchedMogomogo", muttererMogomogoSessionId, mogomogoKey),
+		};
+	}
+
 	async saveMogomogo(
 		mogomogoKey: MogomogoKey,
 		record: ReadonlyRecursive<MogomogoRecord>,
 	): Promise<void> {
-		await Promise.all([
-			this.#setJson(this.#key("mogomogo", mogomogoKey), {
-				muttererMogomogoSessionId: record.muttererMogomogoSessionId,
-				openedAt: record.openedAt.getTime(),
-				lastActiveAt: record.lastActiveAt.getTime(),
-			} satisfies Serialized<MogomogoRecord>),
-			this.#redis.zadd(this.#key("mogomogos"), record.lastActiveAt.getTime(), mogomogoKey),
-		]);
+		const marks = this.#marksOf(mogomogoKey, record.muttererMogomogoSessionId);
+		await this.#redis.del(marks.deleted, marks.lastActiveAt);
+		// Before the index, which `#reindexMogomogo()` relies on
+		await this.#setJson(this.#key("mogomogo", mogomogoKey), {
+			muttererMogomogoSessionId: record.muttererMogomogoSessionId,
+			openedAt: record.openedAt.getTime(),
+			lastActiveAt: record.lastActiveAt.getTime(),
+		} satisfies Serialized<MogomogoRecord>);
+		await this.#redis.zadd(this.#key("mogomogos"), record.lastActiveAt.getTime(), mogomogoKey);
 	}
 
 	async loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord> {
 		const raw = await this.#getJson<Serialized<MogomogoRecord>>(this.#key("mogomogo", mogomogoKey));
-		return raw === null
-			? null
-			: { ...raw, openedAt: new Date(raw.openedAt), lastActiveAt: new Date(raw.lastActiveAt) };
+		if (raw === null) return null;
+		const marks = this.#marksOf(mogomogoKey, raw.muttererMogomogoSessionId);
+		const [deleted, touchedAt] = await Promise.all([
+			this.#redis.get(marks.deleted),
+			this.#getJson<number>(marks.lastActiveAt),
+		]);
+		if (deleted !== null) return null;
+		return {
+			...raw,
+			openedAt: new Date(raw.openedAt),
+			lastActiveAt: new Date(touchedAt ?? raw.lastActiveAt),
+		};
+	}
+
+	/** Make the index of the mogomogos agree with the record, after writing to it what may be outdated */
+	async #reindexMogomogo(mogomogoKey: MogomogoKey) {
+		await this.#redis.zrem(this.#key("mogomogos"), mogomogoKey);
+		const record = await this.loadMogomogo(mogomogoKey);
+		if (record)
+			await this.#redis.zadd(this.#key("mogomogos"), record.lastActiveAt.getTime(), mogomogoKey);
+	}
+
+	async touchMogomogo(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+		lastActiveAt: Date,
+	): Promise<boolean> {
+		const isOfMutterer = async () =>
+			(await this.loadMogomogo(mogomogoKey))?.muttererMogomogoSessionId ===
+			muttererMogomogoSessionId;
+		if (!(await isOfMutterer())) return false;
+
+		// The record itself is not written, as another one may have been saved by now
+		const marks = this.#marksOf(mogomogoKey, muttererMogomogoSessionId);
+		await this.#setJson(marks.lastActiveAt, lastActiveAt.getTime());
+		await this.#redis.pexpire(this.#key("mogomogo", mogomogoKey), this.#keyTtl);
+		await this.#redis.zadd(this.#key("mogomogos"), lastActiveAt.getTime(), mogomogoKey);
+
+		if (await isOfMutterer()) return true;
+		await this.#reindexMogomogo(mogomogoKey);
+		return false;
 	}
 
 	async deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void> {
@@ -243,6 +301,21 @@ export class RedisStorageProvider implements StorageProvider {
 			this.#redis.del(this.#key("mogomogo", mogomogoKey)),
 			this.#redis.zrem(this.#key("mogomogos"), mogomogoKey),
 		]);
+	}
+
+	async deleteMogomogoOfMutterer(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+	): Promise<boolean> {
+		const record = await this.loadMogomogo(mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== muttererMogomogoSessionId) return false;
+
+		// Only marked, as deleting the record could delete another one saved by now.
+		// `NX` lets only one of the callers deleting it at the same time be told that it did.
+		const { deleted } = this.#marksOf(mogomogoKey, muttererMogomogoSessionId);
+		if ((await this.#redis.set(deleted, "1", "PX", this.#keyTtl, "NX")) === null) return false;
+		await this.#reindexMogomogo(mogomogoKey);
+		return true;
 	}
 
 	async listActiveMogomogos({

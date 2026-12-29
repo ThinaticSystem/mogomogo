@@ -115,7 +115,92 @@ for (const [name, create] of providers) {
 			]);
 		});
 
+		test("deletes no more outdated tapper sessions than the limit", async ({ expect }) => {
+			const storage = create();
+			for (const [id, seconds] of [
+				["t2", 2],
+				["t1", 1],
+				["t3", 3],
+			] as const) {
+				await storage.saveTapperSession(id, {
+					webRtcServerSessionId: `w-${id}`,
+					muttererMogomogoSessionId: "m1",
+					tracks: [{ mid: "0" }],
+					createdAt: t(0),
+					lastActiveAt: t(seconds),
+				});
+			}
+			const first = await storage.deleteOutdatedTapperSessions(t(10), { limit: 2 });
+			expect(first).toHaveLength(2);
+			const rest = await storage.deleteOutdatedTapperSessions(t(10), { limit: 2 });
+			expect(rest).toHaveLength(1);
+			expect([...first, ...rest].map(({ mogomogoSessionId }) => mogomogoSessionId).sort()).toEqual([
+				"t1",
+				"t2",
+				"t3",
+			]);
+		});
+
+		const openedBy = (muttererMogomogoSessionId: string) => ({
+			muttererMogomogoSessionId,
+			openedAt: t(0),
+			lastActiveAt: t(0),
+		});
+
+		test("touches a mogomogo only for the mutterer it is of", async ({ expect }) => {
+			const storage = create();
+			await storage.saveMogomogo("a", openedBy("m1"));
+
+			expect(await storage.touchMogomogo?.("a", "m2", t(5))).toBe(false);
+			expect(await storage.loadMogomogo("a")).toEqual(openedBy("m1"));
+			expect(await storage.touchMogomogo?.("a", "m1", t(5))).toBe(true);
+			expect(await storage.loadMogomogo("a")).toEqual({ ...openedBy("m1"), lastActiveAt: t(5) });
+			expect(await storage.listActiveMogomogos({ activeSince: t(3), limit: 10 })).toEqual(["a"]);
+
+			expect(await storage.touchMogomogo?.("b", "m1", t(5))).toBe(false);
+			expect(await storage.loadMogomogo("b")).toBeNull();
+			expect(await storage.listActiveMogomogos({ activeSince: t(0), limit: 10 })).toEqual(["a"]);
+		});
+
+		test("deletes a mogomogo only for the mutterer it is of, once", async ({ expect }) => {
+			const storage = create();
+			await storage.saveMogomogo("a", openedBy("m1"));
+
+			expect(await storage.deleteMogomogoOfMutterer?.("a", "m2")).toBe(false);
+			expect(await storage.loadMogomogo("a")).not.toBeNull();
+			expect(
+				await Promise.all([
+					storage.deleteMogomogoOfMutterer?.("a", "m1"),
+					storage.deleteMogomogoOfMutterer?.("a", "m1"),
+				]),
+			).toEqual([true, false]);
+			expect(await storage.loadMogomogo("a")).toBeNull();
+			expect(await storage.touchMogomogo?.("a", "m1", t(5))).toBe(false);
+			expect(await storage.listActiveMogomogos({ activeSince: t(0), limit: 10 })).toEqual([]);
+			expect(await storage.listOutdatedMogomogos(t(10))).toEqual([]);
+
+			// Saved again, it is there again
+			await storage.saveMogomogo("a", openedBy("m1"));
+			expect(await storage.loadMogomogo("a")).toEqual(openedBy("m1"));
+			expect(await storage.listActiveMogomogos({ activeSince: t(0), limit: 10 })).toEqual(["a"]);
+		});
+
 		if (name === "RedisStorageProvider") {
+			test("keeps a touched mogomogo beyond the TTL of its keys", async ({ expect }) => {
+				let now = 0;
+				const storage = new RedisStorageProvider({
+					redis: createFakeRedis({ now: () => now }),
+					keyTtl: 1_000,
+				});
+				await storage.saveMogomogo("a", openedBy("m1"));
+				for (const at of [800, 1_600]) {
+					now = at;
+					await storage.touchMogomogo("a", "m1", t(5));
+				}
+				now = 2_400;
+				expect((await storage.loadMogomogo("a"))?.lastActiveAt).toEqual(t(5));
+			});
+
 			test("takes a lock only once until it expires", async ({ expect }) => {
 				const storage = create();
 				expect(await storage.tryLock?.("job", 1_000)).toBe(true);

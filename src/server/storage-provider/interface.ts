@@ -84,16 +84,42 @@ export interface StorageProvider<TErrorDetails = unknown> {
 	): Promise<number>;
 	/**
 	 * Delete tapper sessions whose {@link TapperSession.lastActiveAt} is older than {@link olderThan}
+	 * @param opts.limit Delete no more than this, the longest outdated first. All of them when omitted.
+	 *                   A provider which ignores it deletes all of them.
 	 * @returns The deleted sessions, whose tracks Mogomogo closes on the WebRTC server
 	 *          (a tapper which stopped keeping alive may still be pulling them)
 	 */
 	deleteOutdatedTapperSessions(
 		olderThan: Date,
+		opts?: { limit?: number | undefined },
 	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]>;
 
 	saveMogomogo(mogomogoKey: MogomogoKey, record: ReadonlyRecursive<MogomogoRecord>): Promise<void>;
 	loadMogomogo(mogomogoKey: MogomogoKey): Promise<null | MogomogoRecord>;
+	/**
+	 * Optional. Update {@link MogomogoRecord.lastActiveAt} only while the record is of the given mutterer,
+	 * without writing back one deleted or replaced by another process meanwhile.
+	 *
+	 * Without it, Mogomogo loads and saves the record, which can overwrite a mogomogo opened again meanwhile.
+	 * @returns Whether the record is of the mutterer
+	 */
+	touchMogomogo?(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+		lastActiveAt: Date,
+	): Promise<boolean>;
 	deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void>;
+	/**
+	 * Optional. Delete the record only while it is of the given mutterer,
+	 * never one saved by another process meanwhile.
+	 *
+	 * Without it, Mogomogo loads and deletes the record, which can delete a mogomogo opened again meanwhile.
+	 * @returns Whether this call deleted it
+	 */
+	deleteMogomogoOfMutterer?(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+	): Promise<boolean>;
 	/**
 	 * Keys of mogomogos whose {@link MogomogoRecord.lastActiveAt} is not older than {@link opts.activeSince},
 	 * the most recently active first

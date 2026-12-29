@@ -45,7 +45,7 @@ A **mogomogo** is identified by a key of your application (a user ID, a channel 
 At most one mutterer mutters in a mogomogo at a time. Expose these through your API after authentication:
 
 ```ts
-// The owner of the mogomogo
+// The owner of the mogomogo. Whoever mutters in it already is stopped once the new one has started
 const { session, toBrowser } = await mogomogo.openMogomogo({ mogomogoKey, fromBrowser });
 await mogomogo.keepMutteringAlive({ mogomogoSessionId, mogomogoKey }); // => { tappersCount }
 await mogomogo.stopMuttering({ mogomogoSessionId }); // => { closedMogomogoKey }
@@ -63,8 +63,9 @@ await mogomogo.stopTapping({ mogomogoSessionId });
 await mogomogo.getMogomogo({ mogomogoKey }); // => { isOpen, tappersCount }
 await mogomogo.listOpenMogomogos({ limit: 100 }); // => mogomogoKey[]
 
-// Periodically (only one process runs it when the storage supports `tryLock()`)
-const { closedMogomogoKeys } = await mogomogo.cleanUpOutdatedSessions();
+// Periodically (only one process runs it when the storage supports `tryLock()`).
+// `limit` bounds the tapper sessions forgotten at once, the rest is left to the next call
+const { closedMogomogoKeys } = await mogomogo.cleanUpOutdatedSessions({ limit: 100 });
 ```
 
 Without mogomogos, `startMuttering()` / `startTapping({ muttererMogomogoSessionId })` work on sessions directly.

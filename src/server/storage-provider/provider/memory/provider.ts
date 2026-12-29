@@ -111,14 +111,16 @@ export class MemoryStorageProvider implements StorageProvider {
 
 	async deleteOutdatedTapperSessions(
 		olderThan: Date,
+		{ limit }: { limit?: number | undefined } = {},
 	): Promise<{ mogomogoSessionId: MogomogoSessionId; session: TapperSession }[]> {
-		const deleted: { mogomogoSessionId: MogomogoSessionId; session: TapperSession }[] = [];
-		for (const [mogomogoSessionId, session] of this.#tappers) {
-			if (session.lastActiveAt.getTime() >= olderThan.getTime()) continue;
+		const outdated = [...this.#tappers]
+			.filter(([, { lastActiveAt }]) => lastActiveAt.getTime() < olderThan.getTime())
+			.sort(([, a], [, b]) => a.lastActiveAt.getTime() - b.lastActiveAt.getTime())
+			.slice(0, limit);
+		return outdated.map(([mogomogoSessionId, session]) => {
 			this.#tappers.delete(mogomogoSessionId);
-			deleted.push({ mogomogoSessionId, session: cloneTapper(session) });
-		}
-		return deleted;
+			return { mogomogoSessionId, session: cloneTapper(session) };
+		});
 	}
 
 	async saveMogomogo(
@@ -133,8 +135,28 @@ export class MemoryStorageProvider implements StorageProvider {
 		return record ? cloneMogomogo(record) : null;
 	}
 
+	async touchMogomogo(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+		lastActiveAt: Date,
+	): Promise<boolean> {
+		const record = this.#mogomogos.get(mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== muttererMogomogoSessionId) return false;
+		record.lastActiveAt = new Date(lastActiveAt.getTime());
+		return true;
+	}
+
 	async deleteMogomogo(mogomogoKey: MogomogoKey): Promise<void> {
 		this.#mogomogos.delete(mogomogoKey);
+	}
+
+	async deleteMogomogoOfMutterer(
+		mogomogoKey: MogomogoKey,
+		muttererMogomogoSessionId: MogomogoSessionId,
+	): Promise<boolean> {
+		const record = this.#mogomogos.get(mogomogoKey);
+		if (record?.muttererMogomogoSessionId !== muttererMogomogoSessionId) return false;
+		return this.#mogomogos.delete(mogomogoKey);
 	}
 
 	async listActiveMogomogos({

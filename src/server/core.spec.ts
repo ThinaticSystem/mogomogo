@@ -1,12 +1,17 @@
+import type { StorageProvider } from "./storage-provider/interface.ts";
 import type { WebRtcServerProvider } from "./web-rtc-server-provider/interface.ts";
+import type { TestContext } from "vitest";
 
 import { suite, test } from "vitest";
 
 import { MogomogoError } from "../error.ts";
+import { createFakeRedis } from "../util/test/fake-redis.ts";
+import { createInterleaved } from "../util/test/interleave.ts";
 import { Mogomogo } from "./core.ts";
 import { MogomogoNotFoundError, MogomogoSessionNotFoundError } from "./error.ts";
 import { StorageProviderError } from "./storage-provider/interface.ts";
 import { MemoryStorageProvider } from "./storage-provider/provider/memory/provider.ts";
+import { RedisStorageProvider } from "./storage-provider/provider/redis/provider.ts";
 import { WebRtcServerProviderError } from "./web-rtc-server-provider/interface.ts";
 
 const createFakeWebRtcServerProvider = () => {
@@ -36,10 +41,9 @@ const createFakeWebRtcServerProvider = () => {
 	return { provider, closed };
 };
 
-const setup = () => {
+const setup = (storage: StorageProvider = new MemoryStorageProvider()) => {
 	let now = new Date("2026-01-01T00:00:00Z");
 	const { provider, closed } = createFakeWebRtcServerProvider();
-	const storage = new MemoryStorageProvider();
 	const reported: MogomogoError[] = [];
 	const mogomogo = new Mogomogo({
 		webRtcServerProvider: provider,
@@ -63,6 +67,58 @@ const startMuttering = (mogomogo: Mogomogo) =>
 			tracks: [{ trackName: "audio", mid: "0" }],
 		},
 	});
+
+const fromBrowser = {
+	sessionDescription: { sdp: "offer-sdp" },
+	tracks: [{ trackName: "audio", mid: "0" }],
+};
+
+const open = (mogomogo: Mogomogo) => mogomogo.openMogomogo({ mogomogoKey: "alice", fromBrowser });
+
+const interleavedMemory = (omit: readonly (keyof StorageProvider)[] = []) => {
+	const { proxy, ...interleaving } = createInterleaved<StorageProvider>(
+		new MemoryStorageProvider(),
+		{ omit },
+	);
+	return { storage: proxy, ...interleaving };
+};
+
+const interleavedRedis = () => {
+	const { proxy, ...interleaving } = createInterleaved(createFakeRedis());
+	return { storage: new RedisStorageProvider({ redis: proxy }), ...interleaving };
+};
+
+/** A storage written before the optional methods which write only the record of one mutterer */
+const withoutConditionalWrites = () =>
+	interleavedMemory(["touchMogomogo", "deleteMogomogoOfMutterer"]);
+
+/**
+ * Do {@link victim} once for every point between two of its calls to the storage at which {@link intruder} can
+ * come in, from the one after {@link from} calls, and {@link check} what is left each time
+ */
+const atEveryPoint = async (
+	create: () => ReturnType<typeof interleavedMemory>,
+	from: number,
+	scenario: (context: ReturnType<typeof setup>) => Promise<{
+		victim: () => Promise<unknown>;
+		intruder: () => Promise<unknown>;
+		check: (point: number) => Promise<void>;
+	}>,
+) => {
+	let point = from;
+	for (; ; point++) {
+		const { storage, arm, disarm } = create();
+		const { victim, intruder, check } = await scenario(setup(storage));
+		arm(point, intruder);
+		// Being told that the session has gone is a fine answer to the one intruded upon
+		await victim().catch((error: unknown) => {
+			if (!(error instanceof MogomogoSessionNotFoundError)) throw error;
+		});
+		if (disarm()) break;
+		await check(point);
+	}
+	return point - from;
+};
 
 suite.concurrent("Mogomogo", () => {
 	test("counts active tappers anonymously", async ({ expect }) => {
@@ -343,6 +399,186 @@ suite.concurrent("Mogomogo", () => {
 		expect(closed).toEqual([
 			{ kind: "receive", sessionId: "webrtc-2", mids: ["0"], renegotiate: false },
 		]);
+	});
+
+	test("closes the tracks of no more tappers than the limit on one clean-up", async ({
+		expect,
+	}) => {
+		const { mogomogo, closed, advance } = setup();
+		const id = (await startMuttering(mogomogo)).session.mogomogoSessionId;
+		for (let i = 0; i < 3; i++) await mogomogo.startTapping({ muttererMogomogoSessionId: id });
+		advance(11_000);
+
+		await mogomogo.cleanUpOutdatedSessions({ limit: 2 });
+		expect(closed).toHaveLength(2);
+		await mogomogo.cleanUpOutdatedSessions({ limit: 2 });
+		expect(closed).toHaveLength(3);
+	});
+
+	test("works with a storage without the optional methods", async ({ expect }) => {
+		const { mogomogo } = setup(withoutConditionalWrites().storage);
+		const first = (await open(mogomogo)).session.mogomogoSessionId;
+		const second = (await open(mogomogo)).session.mogomogoSessionId;
+		const keepAlive = (mogomogoSessionId: string) =>
+			mogomogo.keepMutteringAlive({ mogomogoSessionId, mogomogoKey: "alice" });
+
+		await expect(keepAlive(first)).rejects.toMatchObject({ reason: "replaced" });
+		expect(await keepAlive(second)).toEqual({ tappersCount: 0 });
+		expect(await mogomogo.closeMogomogo({ mogomogoKey: "alice" })).toEqual({ wasOpen: true });
+		expect(await mogomogo.listOpenMogomogos()).toEqual([]);
+	});
+
+	suite("opening a mogomogo which someone mutters in", () => {
+		test("leaves the previous mutterer muttering when the new one fails to start", async ({
+			expect,
+		}) => {
+			const { mogomogo, provider, closed } = setup();
+			const first = (await open(mogomogo)).session.mogomogoSessionId;
+			provider.createTrack = async () => {
+				throw new Error("503 Service Unavailable");
+			};
+
+			await expect(open(mogomogo)).rejects.toBeInstanceOf(WebRtcServerProviderError);
+			expect(closed).toEqual([]);
+			expect(
+				await mogomogo.keepMutteringAlive({
+					mogomogoSessionId: first,
+					mogomogoKey: "alice",
+				}),
+			).toEqual({ tappersCount: 0 });
+		});
+
+		test("undoes the new mutterer when the previous one cannot be read", async ({ expect }) => {
+			const { mogomogo, storage, closed } = setup();
+			const first = (await open(mogomogo)).session.mogomogoSessionId;
+			const load = storage.loadMogomogo;
+			storage.loadMogomogo = async () => {
+				throw new Error("ECONNREFUSED");
+			};
+
+			await expect(open(mogomogo)).rejects.toBeInstanceOf(StorageProviderError);
+			storage.loadMogomogo = load;
+			expect(closed).toEqual([
+				{ kind: "send", sessionId: "webrtc-2", mids: ["0"], renegotiate: false },
+			]);
+			expect(await mogomogo.isMutteringActive({ mogomogoSessionId: first })).toBe(true);
+		});
+
+		test("leaves the previous record to the clean-up when the new one cannot be stored", async ({
+			expect,
+		}) => {
+			const { mogomogo, storage, closed, advance } = setup();
+			await open(mogomogo);
+			storage.saveMogomogo = async () => {
+				throw new Error("ECONNREFUSED");
+			};
+
+			await expect(open(mogomogo)).rejects.toBeInstanceOf(StorageProviderError);
+			expect(closed.map(({ sessionId }) => sessionId)).toEqual(["webrtc-1", "webrtc-2"]);
+			advance(11_000);
+			// So that the application is told that it has ended
+			expect(await mogomogo.cleanUpOutdatedSessions()).toEqual({
+				closedMogomogoKeys: ["alice"],
+			});
+		});
+	});
+
+	suite("another process coming in between two calls to the storage", () => {
+		const storages = [
+			["MemoryStorageProvider", () => interleavedMemory()],
+			["RedisStorageProvider", interleavedRedis],
+		] as const;
+
+		test.for([
+			...storages,
+			["a storage without the optional methods", withoutConditionalWrites],
+		] as const)(
+			"%s: a keep-alive does not bring back what has just been stopped",
+			async ([, create], { expect }) => {
+				const points = await atEveryPoint(create, 0, async ({ mogomogo, storage }) => {
+					const id = (await open(mogomogo)).session.mogomogoSessionId;
+					return {
+						victim: () =>
+							mogomogo.keepMutteringAlive({
+								mogomogoSessionId: id,
+								mogomogoKey: "alice",
+							}),
+						intruder: () => mogomogo.stopMuttering({ mogomogoSessionId: id }),
+						check: async (point) => {
+							expect(await storage.loadMogomogo("alice"), `${point}`).toBeNull();
+							expect(await storage.loadMuttererSession(id), `${point}`).toBeNull();
+							expect(await mogomogo.listOpenMogomogos(), `${point}`).toEqual([]);
+						},
+					};
+				});
+				expect(points).toBeGreaterThan(2);
+			},
+		);
+
+		/** The mogomogo opened by the intruder stays open whatever the victim does to the previous one */
+		const keepsTheNewOne = async (
+			create: () => ReturnType<typeof interleavedMemory>,
+			from: number,
+			victimOf: (mogomogo: Mogomogo, previousId: string) => () => Promise<unknown>,
+			{ expect }: Pick<TestContext, "expect">,
+		) => {
+			const points = await atEveryPoint(create, from, async ({ mogomogo, storage }) => {
+				const previous = (await open(mogomogo)).session.mogomogoSessionId;
+				let next = "";
+				return {
+					victim: victimOf(mogomogo, previous),
+					intruder: async () => {
+						next = (await open(mogomogo)).session.mogomogoSessionId;
+					},
+					check: async (point) => {
+						expect(
+							(await storage.loadMogomogo("alice"))?.muttererMogomogoSessionId,
+							`${point}`,
+						).toBe(next);
+						expect(await mogomogo.listOpenMogomogos(), `${point}`).toEqual(["alice"]);
+					},
+				};
+			});
+			expect(points).toBeGreaterThan(1);
+		};
+
+		test.for(storages)(
+			"%s: a keep-alive of the previous mutterer does not overwrite the new one",
+			async ([, create], context) => {
+				await keepsTheNewOne(
+					create,
+					0,
+					(mogomogo, mogomogoSessionId) => () =>
+						mogomogo.keepMutteringAlive({ mogomogoSessionId, mogomogoKey: "alice" }),
+					context,
+				);
+			},
+		);
+
+		test.for(storages)(
+			"%s: stopping the previous mutterer does not delete the new one",
+			async ([, create], context) => {
+				await keepsTheNewOne(
+					create,
+					0,
+					(mogomogo, mogomogoSessionId) => () => mogomogo.stopMuttering({ mogomogoSessionId }),
+					context,
+				);
+			},
+		);
+
+		test.for(storages)(
+			"%s: closing the mogomogo does not delete one opened after it was read",
+			async ([, create], context) => {
+				// From 1: one opened before the mogomogo is read is closed, being the one in it
+				await keepsTheNewOne(
+					create,
+					1,
+					(mogomogo) => () => mogomogo.closeMogomogo({ mogomogoKey: "alice" }),
+					context,
+				);
+			},
+		);
 	});
 
 	suite("errors", () => {
